@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autonomous Research Assistant — ARA</title>
+  <meta name="description" content="Autonomous Research Assistant: multi-step AI research agent with real tool execution, adaptation, and persistent history." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <!-- SCREEN 1: LOGIN / SIGN UP -->
+  <div id="auth-screen" class="auth-shell">
+    <section class="auth-brand" aria-label="Application overview">
+      <div class="brand-badge">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.5-3.5" stroke-linecap="round" />
+            <circle cx="11" cy="11" r="2.2" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <span class="brand-pill">PromptWars &bull; Autonomous Systems</span>
+      </div>
+
+      <h1 class="auth-title">Autonomous Research Assistant</h1>
+      <p class="auth-tagline">Research Smarter. Get Real Results.</p>
+      <p class="auth-description">
+        An autonomous AI research agent powered by Google Gemini that plans multi-step investigations,
+        queries live public sources, adapts when information is incomplete, and saves verified reports
+        to your personal workspace.
+      </p>
+
+      <ul class="capability-list">
+        <li class="capability-item">
+          <span class="cap-num" aria-hidden="true">1</span>
+          <div>
+            <strong>Multi-step AI Research Agent</strong>
+            <span>Understands objectives, creates structured plans, searches live sources, and adapts.</span>
+          </div>
+        </li>
+        <li class="capability-item">
+          <span class="cap-num" aria-hidden="true">2</span>
+          <div>
+            <strong>Real-time Progress Tracking</strong>
+            <span>Watch live tool executions, source evaluations, and agent decisions step by step.</span>
+          </div>
+        </li>
+        <li class="capability-item">
+          <span class="cap-num" aria-hidden="true">3</span>
+          <div>
+            <strong>Save Your Results</strong>
+            <span>Access private research history and full cited reports across sessions via Firestore.</span>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <main class="auth-card-wrap" id="auth-main">
+      <div class="auth-card">
+        <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+          <button
+            type="button"
+            role="tab"
+            id="tab-login"
+            aria-selected="true"
+            class="auth-tab active"
+          >Login</button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-signup"
+            aria-selected="false"
+            class="auth-tab"
+          >Sign Up</button>
+        </div>
+
+        <div id="auth-config-alert" class="alert alert-warning hidden" role="status">
+          <strong>Firebase setup required</strong>
+          <p id="auth-config-message"></p>
+        </div>
+
+        <div id="auth-error-alert" class="alert alert-error hidden" role="alert"></div>
+        <div id="auth-success-alert" class="alert alert-success hidden" role="status"></div>
+
+        <form id="auth-form" novalidate>
+          <div class="form-group">
+            <label for="auth-email">Email address</label>
+            <input
+              id="auth-email"
+              name="email"
+              type="email"
+              autocomplete="email"
+              required
+              placeholder="researcher@university.edu"
+            />
+          </div>
+
+          <div class="form-group">
+            <label for="auth-password">Password</label>
+            <div class="password-wrap">
+              <input
+                id="auth-password"
+                name="password"
+                type="password"
+                autocomplete="current-password"
+                required
+                minlength="6"
+                placeholder="Enter your password"
+              />
+              <button
+                type="button"
+                id="toggle-password-btn"
+                class="icon-btn"
+                aria-label="Show password"
+                aria-pressed="false"
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="auth-options">
+            <label class="checkbox-label">
+              <input type="checkbox" id="remember-session" checked />
+              <span>Remember session</span>
+            </label>
+            <button type="button" id="forgot-password-btn" class="link-btn">
+              Forgot password?
+            </button>
+          </div>
+
+          <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-full">
+            <span class="btn-spinner hidden" id="auth-spinner" aria-hidden="true"></span>
+            <span id="auth-submit-label">Login</span>
+          </button>
+        </form>
+
+        <div id="google-signin-wrap" class="hidden">
+          <div class="divider"><span>or</span></div>
+          <button type="button" id="google-signin-btn" class="btn btn-secondary btn-full">
+            Continue with Google
+          </button>
+        </div>
+
+        <p class="auth-switch-copy">
+          <span id="auth-switch-prompt">New to Autonomous Research Assistant?</span>
+          <button type="button" id="auth-switch-link" class="link-btn">Sign Up</button>
+        </p>
+      </div>
+    </main>
+  </div>
+
+  <!-- AUTHENTICATED APPLICATION SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="mobile-topbar">
+      <button
+        type="button"
+        id="mobile-menu-btn"
+        class="mobile-menu-btn"
+        aria-label="Open navigation menu"
+        aria-expanded="false"
+        aria-controls="sidebar-nav"
+      >
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 6h18M3 12h18M3 18h18" stroke-linecap="round" />
+        </svg>
+      </button>
+      <span class="mobile-brand">ARA</span>
+      <span id="mobile-user-badge" class="user-pill"></span>
+    </header>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <aside id="sidebar-nav" class="sidebar" aria-label="Main navigation">
+      <div class="sidebar-brand">
+        <div class="brand-icon small" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.5-3.5" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div>
+          <div class="sidebar-title">ARA</div>
+          <div class="sidebar-sub">Research Agent</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item active" data-view="dashboard">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5" />
+            <rect x="14" y="3" width="7" height="7" rx="1.5" />
+            <rect x="3" y="14" width="7" height="7" rx="1.5" />
+            <rect x="14" y="14" width="7" height="7" rx="1.5" />
+          </svg>
+          <span>Dashboard</span>
+        </button>
+        <button type="button" class="nav-item" data-view="new-research">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 8v8M8 12h8" stroke-linecap="round" />
+          </svg>
+          <span>New Research</span>
+        </button>
+        <button type="button" class="nav-item" data-view="history">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 3v5h5M12 7v5l3 2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>My History</span>
+        </button>
+        <button type="button" class="nav-item" data-view="account">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="8" r="4" />
+            <path d="M4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5" stroke-linecap="round" />
+          </svg>
+          <span>Account</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-user" id="sidebar-user-email"></div>
+        <button type="button" id="logout-btn" class="nav-item logout-item">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" stroke-linecap="round" />
+            <path d="M16 17l5-5-5-5M21 12H9" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Logout</span>
+        </button>
+      </div>
+    </aside>
+
+    <main id="main-content" class="main-content" tabindex="-1">
+      <div id="global-alert" class="alert alert-warning hidden" role="status"></div>
+
+      <!-- SCREEN 2: USER DASHBOARD -->
+      <section id="view-dashboard" class="view">
+        <header class="page-header">
+          <div>
+            <h1>Welcome back!</h1>
+            <p class="subtitle">Your AI Research Assistant Dashboard</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="dash-header-new-btn">
+            + New Research
+          </button>
+        </header>
+
+        <div class="hero-card">
+          <div>
+            <span class="eyebrow">Autonomous Multi-Step Agent</span>
+            <h2>Start New Research</h2>
+            <p>
+              Provide any research objective. ARA will plan tasks, search and read live web sources,
+              detect information gaps, adapt its strategy, and deliver a cited report.
+            </p>
+          </div>
+          <button type="button" class="btn btn-light" id="dash-card-new-btn">
+            New Research &rarr;
+          </button>
+        </div>
+
+        <section aria-label="Research Summary" class="stats-grid">
+          <article class="stat-card">
+            <span class="stat-label">Total Research Sessions</span>
+            <strong class="stat-value" id="stat-total">0</strong>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">Completed Research</span>
+            <strong class="stat-value stat-success" id="stat-completed">0</strong>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">In Progress</span>
+            <strong class="stat-value stat-info" id="stat-progress">0</strong>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">Failed Research</span>
+            <strong class="stat-value stat-danger" id="stat-failed">0</strong>
+          </article>
+        </section>
+
+        <section class="panel" aria-label="Recent Activity">
+          <div class="panel-header">
+            <h2>Recent Activity</h2>
+            <button type="button" class="link-btn" id="view-all-history-btn">View all history</button>
+          </div>
+          <div id="dashboard-empty-state" class="empty-state hidden">
+            <p>No research sessions yet. Start your first research task.</p>
+            <button type="button" class="btn btn-primary" id="empty-start-btn">Start First Research</button>
+          </div>
+          <div id="dashboard-activity-list" class="activity-table-wrap hidden"></div>
+        </section>
+      </section>
+
+      <!-- SCREEN 3: NEW RESEARCH -->
+      <section id="view-new-research" class="view hidden">
+        <header class="page-header">
+          <div>
+            <h1>Start New Research</h1>
+            <p class="subtitle">Tell your AI agent what you want to research.</p>
+          </div>
+        </header>
+
+        <div class="panel form-panel">
+          <div id="new-research-error" class="alert alert-error hidden" role="alert"></div>
+
+          <form id="new-research-form" novalidate>
+            <div class="form-group">
+              <label for="research-objective-input">Research objective</label>
+              <textarea
+                id="research-objective-input"
+                name="objective"
+                rows="5"
+                maxlength="2000"
+                required
+                placeholder="Research renewable energy developments in India and prepare a structured report."
+              ></textarea>
+              <div class="input-meta">
+                <span>Be specific about scope, region, or comparison criteria when applicable.</span>
+                <span id="objective-char-count">0 / 2000</span>
+              </div>
+            </div>
+
+            <div class="quick-example-row">
+              <span class="muted-label">Example prompt:</span>
+              <button type="button" id="fill-example-btn" class="chip-btn">
+                Use renewable energy in India example
+              </button>
+            </div>
+
+            <div id="clarification-box" class="clarification-box hidden">
+              <h3>Quick Clarification Needed</h3>
+              <p id="clarification-reason" class="muted-text"></p>
+              <div id="clarification-fields"></div>
+            </div>
+
+            <div class="form-actions">
+              <button type="button" class="btn btn-secondary" id="cancel-new-research-btn">
+                Back to Dashboard
+              </button>
+              <button type="submit" class="btn btn-primary" id="start-research-submit-btn">
+                <span class="btn-spinner hidden" id="start-research-spinner" aria-hidden="true"></span>
+                <span id="start-research-label">Start Research</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- SCREEN 4: AUTONOMOUS AGENT EXECUTION -->
+      <section id="view-execution" class="view hidden">
+        <header class="page-header">
+          <div>
+            <span class="eyebrow">Autonomous Execution Pipeline</span>
+            <h1 id="exec-objective-title">Research in Progress</h1>
+            <p class="subtitle" id="exec-status-subtitle">Agent is initializing workflow...</p>
+          </div>
+          <div class="header-actions">
+            <span id="exec-status-badge" class="status-badge status-in_progress">In Progress</span>
+            <button type="button" id="exec-view-report-btn" class="btn btn-primary hidden">
+              View Final Report
+            </button>
+          </div>
+        </header>
+
+        <div class="exec-grid">
+          <div class="panel">
+            <h2>Autonomous Workflow</h2>
+            <ol id="workflow-steps-list" class="workflow-steps"></ol>
+          </div>
+
+          <div class="panel">
+            <h2>Research Plan &amp; Tool Tasks</h2>
+            <div id="exec-plan-list" class="plan-list">
+              <p class="muted-text">Waiting for Step 2: Research plan generation...</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="exec-grid">
+          <div class="panel">
+            <h2>Live Activity Log</h2>
+            <ul id="live-activity-log" class="timeline-log" aria-live="polite"></ul>
+          </div>
+
+          <div class="panel">
+            <h2>Collected Sources (<span id="exec-sources-count">0</span>)</h2>
+            <ul id="exec-sources-list" class="sources-preview-list">
+              <li class="muted-text">No sources collected yet.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- PHASE 3: FINAL RESEARCH RESULTS -->
+      <section id="view-result" class="view hidden">
+        <header class="page-header">
+          <div>
+            <span class="eyebrow">Research Report</span>
+            <h1 id="result-objective-title">Research Result</h1>
+            <p class="subtitle">
+              <span id="result-date"></span> &bull;
+              <span id="result-status-badge" class="status-badge"></span>
+            </p>
+          </div>
+          <div class="header-actions">
+            <button type="button" id="copy-report-btn" class="btn btn-secondary">Copy Markdown</button>
+            <button type="button" id="result-new-btn" class="btn btn-primary">Start New Research</button>
+            <button type="button" id="result-dash-btn" class="btn btn-secondary">Return to Dashboard</button>
+          </div>
+        </header>
+
+        <div class="panel">
+          <h2>Executive Summary</h2>
+          <p id="result-summary" class="summary-copy"></p>
+        </div>
+
+        <div class="exec-grid">
+          <div class="panel">
+            <h2>Key Findings</h2>
+            <ul id="result-findings-list" class="findings-list"></ul>
+          </div>
+
+          <div class="panel">
+            <h2>Limitations &amp; Uncertainty</h2>
+            <ul id="result-limitations-list" class="limitations-list"></ul>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Detailed Report</h2>
+          <article id="result-detailed-report" class="markdown-body"></article>
+        </div>
+
+        <div class="exec-grid">
+          <div class="panel">
+            <h2>Verified Sources &amp; URLs</h2>
+            <ul id="result-sources-list" class="sources-list"></ul>
+          </div>
+
+          <div class="panel">
+            <h2>Research Plan &amp; Task Outcomes</h2>
+            <h3 class="sub-heading">Completed Tasks</h3>
+            <ul id="result-completed-tasks" class="task-outcome-list"></ul>
+            <h3 class="sub-heading">Incomplete Tasks</h3>
+            <ul id="result-incomplete-tasks" class="task-outcome-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- PHASE 4: MY HISTORY -->
+      <section id="view-history" class="view hidden">
+        <header class="page-header">
+          <div>
+            <h1>My History</h1>
+            <p class="subtitle">All research sessions saved privately to your account.</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="history-new-btn">+ New Research</button>
+        </header>
+
+        <div class="panel">
+          <div class="history-toolbar">
+            <div class="form-group compact">
+              <label for="history-search-input" class="sr-only">Search history</label>
+              <input id="history-search-input" type="search" placeholder="Search by research objective..." />
+            </div>
+            <div class="form-group compact">
+              <label for="history-status-filter" class="sr-only">Filter by status</label>
+              <select id="history-status-filter">
+                <option value="all">All statuses</option>
+                <option value="completed">Completed</option>
+                <option value="completed_with_limitations">Completed with limitations</option>
+                <option value="in_progress">In Progress</option>
+                <option value="failed">Failed</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="history-empty-state" class="empty-state hidden">
+            <p>No research sessions yet. Start your first research task.</p>
+          </div>
+          <div id="history-list" class="activity-table-wrap hidden"></div>
+        </div>
+      </section>
+
+      <!-- PHASE 5: ACCOUNT PAGE -->
+      <section id="view-account" class="view hidden">
+        <header class="page-header">
+          <div>
+            <h1>Account</h1>
+            <p class="subtitle">Authenticated Firebase identity and session controls.</p>
+          </div>
+        </header>
+
+        <div class="panel account-panel">
+          <dl class="account-details">
+            <div>
+              <dt>Authenticated Email</dt>
+              <dd id="account-email">—</dd>
+            </div>
+            <div>
+              <dt>User ID (Firebase UID)</dt>
+              <dd id="account-uid" class="mono">—</dd>
+            </div>
+            <div>
+              <dt>Email Verified</dt>
+              <dd id="account-verified">—</dd>
+            </div>
+            <div>
+              <dt>Sign-In Provider</dt>
+              <dd id="account-provider">—</dd>
+            </div>
+            <div>
+              <dt>Account Created</dt>
+              <dd id="account-created">—</dd>
+            </div>
+            <div>
+              <dt>Last Sign-In</dt>
+              <dd id="account-last-signin">—</dd>
+            </div>
+          </dl>
+
+          <div class="account-actions">
+            <button type="button" id="account-logout-btn" class="btn btn-danger">Logout</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

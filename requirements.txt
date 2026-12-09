@@ -1,0 +1,2 @@
+# Zero third-party Python dependencies required — uses Python 3.11+ standard library.
+# Keep this file for Cloud Run / container build compatibility.
