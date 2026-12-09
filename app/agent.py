@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import uuid
@@ -306,11 +307,13 @@ class ResearchJobManager:
                     )
                     collected_count += 1
 
-                # For web_search, fetch top 2 pages to get deeper evidence (and observe real HTTP failures!)
+                # For web_search, fetch top pages to get deeper evidence (capped on Vercel serverless)
                 if tool_name == "web_search" and hits:
+                    is_vercel = os.getenv("VERCEL") == "1"
+                    max_deep_fetches = 1 if is_vercel else 2
                     fetched_ok = 0
                     for candidate in hits[:3]:
-                        if fetched_ok >= 2:
+                        if fetched_ok >= max_deep_fetches:
                             break
                         cand_url = candidate.get("url", "")
                         if not cand_url:
@@ -423,7 +426,8 @@ class ResearchJobManager:
                     "}"
                 ),
             )
-            raw_tasks = (plan_data.get("tasks") or [])[:5]
+            max_initial_tasks = 3 if os.getenv("VERCEL") == "1" else 5
+            raw_tasks = (plan_data.get("tasks") or [])[:max_initial_tasks]
             if not raw_tasks:
                 raw_tasks = [
                     {
@@ -505,7 +509,7 @@ class ResearchJobManager:
                 step="decide_and_adapt",
             )
 
-            max_adaptations = 2
+            max_adaptations = 1 if os.getenv("VERCEL") == "1" else 2
             adaptation_round = 0
             handled_failed_ids: set[str] = set()
             while adaptation_round < max_adaptations:

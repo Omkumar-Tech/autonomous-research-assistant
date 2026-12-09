@@ -68,6 +68,18 @@ class Settings:
         }
 
 
+def _read_first_env(*names: str) -> str:
+    for name in names:
+        val = os.getenv(name, "").strip().strip('"').strip("'")
+        if val and not _is_placeholder(val):
+            return val
+    for name in names:
+        val = os.getenv(name, "").strip().strip('"').strip("'")
+        if val:
+            return val
+    return ""
+
+
 def load_settings() -> Settings:
     """Read current environment variables into a Settings instance."""
     _load_dotenv_file(ROOT_DIR / ".env")
@@ -75,9 +87,11 @@ def load_settings() -> Settings:
         port=int(os.getenv("PORT", "8080")),
         host=os.getenv("HOST", "0.0.0.0"),
         app_env=os.getenv("APP_ENV", "development"),
-        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_api_key=_read_first_env(
+            "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_API_KEY"
+        ),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
         or "gemini-3.5-flash-lite",
-        google_search_api_key=os.getenv("GOOGLE_SEARCH_API_KEY", "").strip(),
-        google_search_engine_id=os.getenv("GOOGLE_SEARCH_ENGINE_ID", "").strip(),
+        google_search_api_key=_read_first_env("GOOGLE_SEARCH_API_KEY"),
+        google_search_engine_id=_read_first_env("GOOGLE_SEARCH_ENGINE_ID"),
     )
