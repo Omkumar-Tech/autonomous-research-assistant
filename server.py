@@ -1,4 +1,4 @@
-"""HTTP server and API gateway for the Autonomous Research Assistant (ARA)."""
+"""HTTP server, WSGI Vercel entrypoint, and API gateway for Autonomous Research Assistant (ARA)."""
 
 from __future__ import annotations
 
@@ -23,12 +23,9 @@ from app.agent import ResearchJobManager, analyze_objective_clarity
 from app.config import ROOT_DIR, Settings, load_settings
 from app.gemini_client import GeminiClient, GeminiError
 from app.security import (
-    AuthError,
-    AuthenticatedUser,
     SecurityValidationError,
     validate_clarifications,
     validate_research_objective,
-    verify_firebase_id_token,
 )
 
 STATIC_ROOT = ROOT_DIR.resolve()
@@ -36,6 +33,7 @@ PID_FILE = ROOT_DIR / ".ara_server.pid"
 ALLOWED_STATIC_PREFIXES = ("css/", "js/")
 ALLOWED_ROOT_FILES = {"index.html", "favicon.svg"}
 MAX_BODY_BYTES = 64_000
+PUBLIC_USER_ID = "public"
 
 JOB_ROUTE_RE = re.compile(r"^/api/research/(res_[a-f0-9]+)$")
 JOB_STREAM_RE = re.compile(r"^/api/research/(res_[a-f0-9]+)/stream$")
@@ -63,13 +61,11 @@ class AppState:
 
     settings: Settings
     job_manager: ResearchJobManager
-    token_verifier: Callable[[str, Settings], AuthenticatedUser]
     gemini_factory: Callable[[Settings], GeminiClient]
 
 
 def create_app_state(
     settings: Settings | None = None,
-    token_verifier: Callable[[str, Settings], AuthenticatedUser] | None = None,
     gemini_factory: Callable[[Settings], GeminiClient] | None = None,
     tool_overrides: dict[str, Callable[..., dict[str, Any]]] | None = None,
 ) -> AppState:
@@ -78,7 +74,6 @@ def create_app_state(
     return AppState(
         settings=resolved,
         job_manager=ResearchJobManager(resolved, tool_overrides=tool_overrides),
-        token_verifier=token_verifier or verify_firebase_id_token,
         gemini_factory=gemini_factory or GeminiClient,
     )
 
@@ -126,13 +121,6 @@ def _parse_json_bytes(raw: bytes) -> dict[str, Any]:
     return data
 
 
-def _authenticate_header(auth_header: str, state: AppState) -> AuthenticatedUser:
-    if not auth_header.startswith("Bearer "):
-        raise AuthError("Authentication required. Provide Bearer token.", status_code=401)
-    token = auth_header[7:].strip()
-    return state.token_verifier(token, state.settings)
-
-
 def _static_response(path: str) -> tuple[int, list[tuple[str, str]], bytes]:
     file_path = _safe_static_path(path)
     if file_path is None:
@@ -164,7 +152,6 @@ def dispatch_request(
     *,
     method: str,
     raw_path: str,
-    auth_header: str,
     body_bytes: bytes = b"",
     serverless: bool = False,
 ) -> tuple[int, list[tuple[str, str]], bytes]:
@@ -179,7 +166,6 @@ def dispatch_request(
                 {
                     "status": "ok",
                     "geminiConfigured": state.settings.gemini_configured,
-                    "firebaseConfigured": state.settings.firebase_configured,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 },
             )
@@ -188,11 +174,7 @@ def dispatch_request(
 
         job_match = JOB_ROUTE_RE.match(path)
         if job_match:
-            try:
-                user = _authenticate_header(auth_header, state)
-            except AuthError as exc:
-                return _json_response(exc.status_code, {"error": str(exc)})
-            job = state.job_manager.get_job(job_match.group(1), user.uid)
+            job = state.job_manager.get_job(job_match.group(1), PUBLIC_USER_ID)
             if job is None:
                 return _json_response(404, {"error": "Research session not found."})
             return _json_response(200, {"job": job})
@@ -206,7 +188,6 @@ def dispatch_request(
             return _json_response(404, {"error": "API endpoint not found."})
 
         try:
-            user = _authenticate_header(auth_header, state)
             body = _parse_json_bytes(body_bytes)
             objective = validate_research_objective(body.get("objective", ""))
 
@@ -224,7 +205,7 @@ def dispatch_request(
                 )
             run_async = not serverless and os.getenv("VERCEL") != "1"
             job = state.job_manager.create_job(
-                user_id=user.uid,
+                user_id=PUBLIC_USER_ID,
                 objective=objective,
                 clarifications=clarifications,
                 gemini_client=gemini,
@@ -232,8 +213,6 @@ def dispatch_request(
             )
             status = 202 if run_async else 200
             return _json_response(status, {"jobId": job["jobId"], "job": job})
-        except AuthError as exc:
-            return _json_response(exc.status_code, {"error": str(exc)})
         except SecurityValidationError as exc:
             return _json_response(400, {"error": str(exc)})
         except GeminiError as exc:
@@ -265,8 +244,8 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             status, headers, body = _json_response(status_code, payload)
             self._write_response(status, headers, body)
 
-        def _stream_job_events(self, job_id: str, user: AuthenticatedUser) -> None:
-            q = state.job_manager.subscribe(job_id, user.uid)
+        def _stream_job_events(self, job_id: str) -> None:
+            q = state.job_manager.subscribe(job_id, PUBLIC_USER_ID)
             if q is None:
                 self._send_json(404, {"error": "Research session not found."})
                 return
@@ -314,19 +293,13 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             path = urlparse(self.path).path
             stream_match = JOB_STREAM_RE.match(path)
             if stream_match:
-                try:
-                    user = _authenticate_header(self.headers.get("Authorization", ""), state)
-                except AuthError as exc:
-                    self._send_json(exc.status_code, {"error": str(exc)})
-                    return
-                self._stream_job_events(stream_match.group(1), user)
+                self._stream_job_events(stream_match.group(1))
                 return
 
             status, headers, body = dispatch_request(
                 state,
                 method="GET",
                 raw_path=self.path,
-                auth_header=self.headers.get("Authorization", ""),
                 serverless=False,
             )
             self._write_response(status, headers, body)
@@ -348,7 +321,6 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 state,
                 method="POST",
                 raw_path=self.path,
-                auth_header=self.headers.get("Authorization", ""),
                 body_bytes=body_bytes,
                 serverless=False,
             )
@@ -367,7 +339,6 @@ def create_wsgi_app(state: AppState | None = None) -> Callable[..., Iterable[byt
         query = environ.get("QUERY_STRING", "")
         if query:
             raw_path = f"{raw_path}?{query}"
-        auth_header = environ.get("HTTP_AUTHORIZATION", "")
 
         body_bytes = b""
         if method.upper() == "POST":
@@ -383,7 +354,6 @@ def create_wsgi_app(state: AppState | None = None) -> Callable[..., Iterable[byt
             app_state,
             method=method,
             raw_path=raw_path,
-            auth_header=auth_header,
             body_bytes=body_bytes,
             serverless=True,
         )
@@ -511,10 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Autonomous Research Assistant listening on http://{host}:{port} (PID {os.getpid()})"
     )
-    print(
-        f"Config status -> Firebase: {app_state.settings.firebase_configured}, "
-        f"Gemini: {app_state.settings.gemini_configured}"
-    )
+    print(f"Config status -> Gemini: {app_state.settings.gemini_configured}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

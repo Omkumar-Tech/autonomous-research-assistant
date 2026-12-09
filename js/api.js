@@ -1,5 +1,5 @@
 /**
- * Backend API client with Bearer authentication and SSE streaming support.
+ * Backend API & SSE streaming client.
  */
 
 export async function fetchPublicConfig() {
@@ -10,13 +10,10 @@ export async function fetchPublicConfig() {
   return resp.json();
 }
 
-async function postJson(path, body, idToken) {
+async function postJson(path, body) {
   const resp = await fetch(path, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${idToken}`,
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const data = await resp.json().catch(() => ({}));
@@ -26,17 +23,16 @@ async function postJson(path, body, idToken) {
   return data;
 }
 
-export function analyzeObjective(objective, idToken) {
-  return postJson("/api/research/analyze", { objective }, idToken);
+export function analyzeObjective(objective) {
+  return postJson("/api/research/analyze", { objective });
 }
 
-export function startResearch(objective, clarifications, idToken) {
-  return postJson("/api/research/start", { objective, clarifications }, idToken);
+export function startResearch(objective, clarifications) {
+  return postJson("/api/research/start", { objective, clarifications });
 }
 
-export async function fetchResearchJob(jobId, idToken) {
+export async function fetchResearchJob(jobId) {
   const resp = await fetch(`/api/research/${encodeURIComponent(jobId)}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
     cache: "no-store",
   });
   const data = await resp.json().catch(() => ({}));
@@ -46,9 +42,8 @@ export async function fetchResearchJob(jobId, idToken) {
   return data.job;
 }
 
-export async function streamResearchEvents(jobId, idToken, onEvent, signal) {
+export async function streamResearchEvents(jobId, onEvent, signal) {
   const resp = await fetch(`/api/research/${encodeURIComponent(jobId)}/stream`, {
-    headers: { Authorization: `Bearer ${idToken}` },
     cache: "no-store",
     signal,
   });

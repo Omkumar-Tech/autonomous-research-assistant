@@ -9,35 +9,19 @@ import {
   startResearch,
   streamResearchEvents,
 } from "./api.js";
-import {
-  getIdToken,
-  initFirebase,
-  listUserResearchSessions,
-  loginEmail,
-  loginGoogle,
-  logoutFirebase,
-  mapAuthError,
-  observeAuth,
-  saveResearchSession,
-  sendPasswordReset,
-  signupEmail,
-  syncUserProfile,
-} from "./firebase.js";
 import { escapeHtml, renderSafeMarkdown } from "./markdown.js";
 
 const EXAMPLE_OBJECTIVE =
   "Research renewable energy developments in India and prepare a structured report.";
+const HISTORY_STORAGE_KEY = "ara_research_history_v1";
 
 const state = {
   publicConfig: null,
-  user: null,
-  authMode: "login",
   sessions: [],
   activeJob: null,
   activeResult: null,
   streamAbort: null,
   pendingClarifications: false,
-  lastFirestoreSyncMs: 0,
 };
 
 const el = (id) => document.getElementById(id);
@@ -77,8 +61,43 @@ function showGlobalAlert(message) {
   box.classList.remove("hidden");
 }
 
+function loadSavedSessions() {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.sort((a, b) =>
+      String(b.updatedAt || b.createdAt || "").localeCompare(
+        String(a.updatedAt || a.createdAt || "")
+      )
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveSessionLocally(job) {
+  if (!job?.jobId) return;
+  const sessions = loadSavedSessions();
+  const idx = sessions.findIndex((item) => item.jobId === job.jobId);
+  if (idx >= 0) {
+    sessions[idx] = job;
+  } else {
+    sessions.unshift(job);
+  }
+  try {
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(sessions.slice(0, 50)));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+  state.sessions = loadSavedSessions();
+  renderDashboard();
+  renderHistory();
+}
+
 function setActiveView(viewName) {
-  const views = ["dashboard", "new-research", "execution", "result", "history", "account"];
+  const views = ["dashboard", "new-research", "execution", "result", "history"];
   for (const name of views) {
     const section = el(`view-${name}`);
     if (section) {
@@ -102,137 +121,6 @@ function closeMobileDrawer() {
   el("sidebar-nav").classList.remove("open");
   el("sidebar-backdrop").classList.add("hidden");
   el("mobile-menu-btn").setAttribute("aria-expanded", "false");
-}
-
-/* ==================== AUTH SCREEN LOGIC ==================== */
-function setAuthMode(mode) {
-  state.authMode = mode;
-  const isLogin = mode === "login";
-  el("tab-login").classList.toggle("active", isLogin);
-  el("tab-signup").classList.toggle("active", !isLogin);
-  el("tab-login").setAttribute("aria-selected", String(isLogin));
-  el("tab-signup").setAttribute("aria-selected", String(!isLogin));
-  el("auth-submit-label").textContent = isLogin ? "Login" : "Create Account";
-  el("auth-switch-prompt").textContent = isLogin
-    ? "New to Autonomous Research Assistant?"
-    : "Already have an account?";
-  el("auth-switch-link").textContent = isLogin ? "Sign Up" : "Login";
-  el("forgot-password-btn").classList.toggle("hidden", !isLogin);
-  el("auth-password").setAttribute("autocomplete", isLogin ? "current-password" : "new-password");
-  hideAuthError();
-  hideAuthSuccess();
-}
-
-function showAuthError(message) {
-  hideAuthSuccess();
-  const alertBox = el("auth-error-alert");
-  alertBox.textContent = message;
-  alertBox.classList.remove("hidden");
-}
-
-function hideAuthError() {
-  el("auth-error-alert").classList.add("hidden");
-  el("auth-error-alert").textContent = "";
-}
-
-function showAuthSuccess(message) {
-  hideAuthError();
-  const alertBox = el("auth-success-alert");
-  alertBox.textContent = message;
-  alertBox.classList.remove("hidden");
-}
-
-function hideAuthSuccess() {
-  el("auth-success-alert").classList.add("hidden");
-  el("auth-success-alert").textContent = "";
-}
-
-function setAuthLoading(loading) {
-  el("auth-submit-btn").disabled = loading;
-  el("auth-spinner").classList.toggle("hidden", !loading);
-}
-
-async function handleAuthSubmit(event) {
-  event.preventDefault();
-  hideAuthError();
-
-  if (!state.publicConfig?.firebaseConfigured) {
-    showAuthError(
-      "Firebase Authentication is not configured yet. Set FIREBASE_* variables in .env and restart the server."
-    );
-    return;
-  }
-
-  const email = el("auth-email").value.trim();
-  const password = el("auth-password").value;
-  const remember = el("remember-session").checked;
-
-  if (!email || !email.includes("@")) {
-    showAuthError("Please enter a valid email address.");
-    return;
-  }
-  if (!password || password.length < 6) {
-    showAuthError("Password must be at least 6 characters long.");
-    return;
-  }
-
-  setAuthLoading(true);
-  try {
-    if (state.authMode === "login") {
-      await loginEmail(email, password, remember);
-    } else {
-      await signupEmail(email, password, remember);
-    }
-  } catch (err) {
-    showAuthError(mapAuthError(err));
-  } finally {
-    setAuthLoading(false);
-  }
-}
-
-async function handlePasswordReset() {
-  hideAuthError();
-  hideAuthSuccess();
-
-  if (!state.publicConfig?.firebaseConfigured) {
-    showAuthError(
-      "Firebase Authentication is not configured yet. Set FIREBASE_* variables in .env and restart the server."
-    );
-    return;
-  }
-
-  const email = el("auth-email").value.trim();
-  if (!email || !email.includes("@")) {
-    showAuthError("Enter your account email address above, then click Forgot password.");
-    el("auth-email").focus();
-    return;
-  }
-
-  setAuthLoading(true);
-  try {
-    await sendPasswordReset(email);
-    showAuthSuccess(`Password reset email sent to ${email}. Check your inbox.`);
-  } catch (err) {
-    showAuthError(mapAuthError(err));
-  } finally {
-    setAuthLoading(false);
-  }
-}
-
-async function handleGoogleSignIn() {
-  hideAuthError();
-  if (!state.publicConfig?.googleSignInEnabled) {
-    showAuthError("Google Sign-In is not enabled in server configuration.");
-    return;
-  }
-  setAuthLoading(true);
-  try {
-    await loginGoogle(el("remember-session").checked);
-  } catch (err) {
-    showAuthError(mapAuthError(err));
-  } finally {
-    setAuthLoading(false);
-  }
 }
 
 /* ==================== DASHBOARD & HISTORY ==================== */
@@ -333,20 +221,6 @@ function renderHistory() {
   }
 }
 
-async function refreshUserSessions() {
-  if (!state.user) return;
-  try {
-    state.sessions = await listUserResearchSessions(state.user.uid);
-    showGlobalAlert("");
-  } catch (err) {
-    showGlobalAlert(
-      `Unable to load saved Firestore history: ${err.message}. Check your Firestore security rules and network connection.`
-    );
-  }
-  renderDashboard();
-  renderHistory();
-}
-
 function openSavedSession(session) {
   if (session.status === "in_progress" && state.activeJob?.jobId === session.jobId) {
     renderExecutionView(state.activeJob);
@@ -395,17 +269,15 @@ async function handleNewResearchSubmit(event) {
 
   if (!state.publicConfig?.geminiConfigured) {
     showNewResearchError(
-      "GEMINI_API_KEY is not configured on the server. Add your Gemini key to .env to run autonomous research."
+      "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY to your environment variables."
     );
     return;
   }
 
   setNewResearchLoading(true);
   try {
-    const idToken = await getIdToken();
-
     if (!state.pendingClarifications) {
-      const analysis = await analyzeObjective(objective, idToken);
+      const analysis = await analyzeObjective(objective);
       if (analysis.needsClarification && Array.isArray(analysis.questions) && analysis.questions.length > 0) {
         state.pendingClarifications = true;
         el("clarification-reason").textContent =
@@ -442,15 +314,9 @@ async function handleNewResearchSubmit(event) {
         }
       });
 
-    const { job } = await startResearch(objective, clarifications, idToken);
+    const { job } = await startResearch(objective, clarifications);
     state.activeJob = job;
-
-    try {
-      await saveResearchSession(state.user.uid, job);
-      await refreshUserSessions();
-    } catch (fsErr) {
-      showGlobalAlert(`Session started, but initial Firestore save failed: ${fsErr.message}`);
-    }
+    saveSessionLocally(job);
 
     resetNewResearchForm();
     el("research-objective-input").value = "";
@@ -458,9 +324,10 @@ async function handleNewResearchSubmit(event) {
 
     renderExecutionView(job);
     setActiveView("execution");
+
     const isTerminal = ["completed", "completed_with_limitations", "failed"].includes(job.status);
     if (!isTerminal) {
-      watchJobStream(job.jobId, idToken);
+      watchJobStream(job.jobId);
     }
   } catch (err) {
     showNewResearchError(err.message || "Unable to start research session.");
@@ -470,23 +337,7 @@ async function handleNewResearchSubmit(event) {
 }
 
 /* ==================== EXECUTION VIEW & SSE STREAM ==================== */
-async function syncJobToFirestore(job, force = false) {
-  if (!state.user || !job) return;
-  const now = Date.now();
-  if (!force && now - state.lastFirestoreSyncMs < 2500) {
-    return;
-  }
-  state.lastFirestoreSyncMs = now;
-  try {
-    await saveResearchSession(state.user.uid, job);
-  } catch (err) {
-    if (force) {
-      showGlobalAlert(`Unable to save final session to Firestore: ${err.message}`);
-    }
-  }
-}
-
-async function watchJobStream(jobId, idToken) {
+async function watchJobStream(jobId) {
   if (state.streamAbort) {
     state.streamAbort.abort();
   }
@@ -496,31 +347,22 @@ async function watchJobStream(jobId, idToken) {
   try {
     await streamResearchEvents(
       jobId,
-      idToken,
-      async (eventData) => {
+      (eventData) => {
         if (eventData.job) {
           state.activeJob = eventData.job;
           renderExecutionView(state.activeJob);
-          const isTerminal = ["completed", "completed_with_limitations", "failed"].includes(
-            state.activeJob.status
-          );
-          await syncJobToFirestore(state.activeJob, isTerminal);
-          if (isTerminal) {
-            await refreshUserSessions();
-          }
+          saveSessionLocally(state.activeJob);
         }
       },
       controller.signal
     );
   } catch (err) {
     if (err.name === "AbortError") return;
-    // Fallback single fetch if SSE drops
     try {
-      const latest = await fetchResearchJob(jobId, idToken);
+      const latest = await fetchResearchJob(jobId);
       state.activeJob = latest;
       renderExecutionView(latest);
-      await syncJobToFirestore(latest, true);
-      await refreshUserSessions();
+      saveSessionLocally(latest);
     } catch (fallbackErr) {
       showGlobalAlert(`Live stream interrupted: ${fallbackErr.message}`);
     }
@@ -547,7 +389,6 @@ function renderExecutionView(job) {
     viewReportBtn.classList.add("hidden");
   }
 
-  // Render 6 workflow steps
   const stepsEl = el("workflow-steps-list");
   stepsEl.innerHTML = (job.steps || [])
     .map(
@@ -565,7 +406,6 @@ function renderExecutionView(job) {
     )
     .join("");
 
-  // Render dynamic research plan
   const planEl = el("exec-plan-list");
   const plan = job.plan || [];
   if (plan.length === 0) {
@@ -591,7 +431,6 @@ function renderExecutionView(job) {
       .join("");
   }
 
-  // Render Live Activity Log
   const logEl = el("live-activity-log");
   const logs = job.activityLog || [];
   logEl.innerHTML = logs
@@ -606,7 +445,6 @@ function renderExecutionView(job) {
     .join("");
   logEl.scrollTop = logEl.scrollHeight;
 
-  // Render Collected Sources
   const sources = job.sources || [];
   el("exec-sources-count").textContent = String(sources.length);
   const sourcesEl = el("exec-sources-list");
@@ -692,38 +530,8 @@ function renderResultView(session) {
     : `<li class="muted-text">None — all planned tasks completed.</li>`;
 }
 
-/* ==================== ACCOUNT VIEW ==================== */
-function renderAccountView(user) {
-  el("account-email").textContent = user.email || "—";
-  el("account-uid").textContent = user.uid || "—";
-  el("account-verified").textContent = user.emailVerified ? "Verified" : "Not verified";
-  const providerIds = (user.providerData || []).map((p) => p.providerId).join(", ");
-  el("account-provider").textContent = providerIds || "password";
-  el("account-created").textContent = user.metadata?.creationTime || "—";
-  el("account-last-signin").textContent = user.metadata?.lastSignInTime || "—";
-}
-
 /* ==================== BOOTSTRAP & EVENT WIRING ==================== */
 function wireEvents() {
-  el("tab-login").addEventListener("click", () => setAuthMode("login"));
-  el("tab-signup").addEventListener("click", () => setAuthMode("signup"));
-  el("auth-switch-link").addEventListener("click", () =>
-    setAuthMode(state.authMode === "login" ? "signup" : "login")
-  );
-
-  el("toggle-password-btn").addEventListener("click", () => {
-    const input = el("auth-password");
-    const btn = el("toggle-password-btn");
-    const showing = input.type === "text";
-    input.type = showing ? "password" : "text";
-    btn.setAttribute("aria-pressed", String(!showing));
-    btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
-  });
-
-  el("auth-form").addEventListener("submit", handleAuthSubmit);
-  el("forgot-password-btn").addEventListener("click", handlePasswordReset);
-  el("google-signin-btn").addEventListener("click", handleGoogleSignIn);
-
   document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.view;
@@ -787,15 +595,6 @@ function wireEvents() {
   el("history-search-input").addEventListener("input", renderHistory);
   el("history-status-filter").addEventListener("change", renderHistory);
 
-  const doLogout = async () => {
-    if (state.streamAbort) {
-      state.streamAbort.abort();
-    }
-    await logoutFirebase();
-  };
-  el("logout-btn").addEventListener("click", doLogout);
-  el("account-logout-btn").addEventListener("click", doLogout);
-
   el("mobile-menu-btn").addEventListener("click", openMobileDrawer);
   el("sidebar-backdrop").addEventListener("click", closeMobileDrawer);
   document.addEventListener("keydown", (e) => {
@@ -807,59 +606,23 @@ function wireEvents() {
 
 async function bootstrap() {
   wireEvents();
+  state.sessions = loadSavedSessions();
+  renderDashboard();
+  renderHistory();
+  setActiveView("dashboard");
 
   try {
     state.publicConfig = await fetchPublicConfig();
-  } catch (err) {
-    el("auth-config-alert").classList.remove("hidden");
-    el("auth-config-message").textContent =
-      "Unable to contact backend server (/api/public-config). Make sure server.py is running.";
-    return;
-  }
-
-  if (!state.publicConfig.firebaseConfigured) {
-    el("auth-config-alert").classList.remove("hidden");
-    el("auth-config-message").textContent =
-      "Firebase credentials are missing. Copy .env.example to .env, add your FIREBASE_* and GEMINI_API_KEY values, and restart the server.";
-  } else {
-    try {
-      await initFirebase(state.publicConfig.firebaseConfig);
-    } catch (err) {
-      el("auth-config-alert").classList.remove("hidden");
-      el("auth-config-message").textContent =
-        `Failed to initialize Firebase SDK: ${err.message}`;
+    if (!state.publicConfig.geminiConfigured) {
+      showGlobalAlert(
+        "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in your environment variables to run live AI research."
+      );
     }
+  } catch {
+    showGlobalAlert(
+      "Unable to contact backend server (/api/public-config). Make sure the server is running."
+    );
   }
-
-  if (state.publicConfig.googleSignInEnabled) {
-    el("google-signin-wrap").classList.remove("hidden");
-  }
-
-  observeAuth(async (user) => {
-    state.user = user;
-    if (!user) {
-      state.sessions = [];
-      state.activeJob = null;
-      state.activeResult = null;
-      el("app-shell").classList.add("hidden");
-      el("auth-screen").classList.remove("hidden");
-      return;
-    }
-
-    el("auth-screen").classList.add("hidden");
-    el("app-shell").classList.remove("hidden");
-    el("sidebar-user-email").textContent = user.email || user.uid;
-    el("mobile-user-badge").textContent = user.email || "";
-
-    renderAccountView(user);
-    setActiveView("dashboard");
-    try {
-      await syncUserProfile(user);
-    } catch {
-      // Non-fatal if Firestore profile write fails; research history refresh below surfaces rule errors.
-    }
-    await refreshUserSessions();
-  });
 }
 
 bootstrap();

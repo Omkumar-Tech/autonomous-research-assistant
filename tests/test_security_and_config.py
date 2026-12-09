@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
-from app.config import Settings
+from app.config import ROOT_DIR, Settings
 from app.security import (
     SecurityValidationError,
     validate_clarifications,
@@ -26,16 +27,9 @@ def _sample_settings(gemini_key: str = "secret-gemini-123", search_key: str = "s
         host="127.0.0.1",
         app_env="test",
         gemini_api_key=gemini_key,
-        gemini_model="gemini-2.5-flash",
+        gemini_model="gemini-3.5-flash-lite",
         google_search_api_key=search_key,
         google_search_engine_id="engine-123",
-        firebase_web_api_key="fb-web-key",
-        firebase_auth_domain="demo.firebaseapp.com",
-        firebase_project_id="demo",
-        firebase_storage_bucket="demo.appspot.com",
-        firebase_messaging_sender_id="12345",
-        firebase_app_id="1:12345:web:abc",
-        firebase_enable_google_signin=False,
     )
 
 
@@ -47,13 +41,24 @@ class SecurityAndConfigTests(unittest.TestCase):
         self.assertNotIn("secret-gemini-123", serialized)
         self.assertNotIn("secret-search-456", serialized)
         self.assertTrue(public["geminiConfigured"])
-        self.assertTrue(public["firebaseConfigured"])
 
     def test_placeholder_keys_treated_as_unconfigured(self) -> None:
         settings = _sample_settings(gemini_key="your_google_gemini_api_key_here")
         self.assertFalse(settings.gemini_configured)
         public = settings.public_config()
         self.assertIn("GEMINI_API_KEY", public["missingEnvVars"])
+
+    def test_frontend_has_no_firebase_or_api_secrets(self) -> None:
+        for frontend_file in (
+            Path(ROOT_DIR / "index.html"),
+            Path(ROOT_DIR / "js" / "app.js"),
+            Path(ROOT_DIR / "js" / "api.js"),
+            Path(ROOT_DIR / "js" / "markdown.js"),
+        ):
+            content = frontend_file.read_text(encoding="utf-8")
+            self.assertNotIn("AIza", content)
+            self.assertNotIn("firebase", content.lower())
+            self.assertNotIn("generativelanguage.googleapis.com", content)
 
     def test_objective_validation(self) -> None:
         cleaned = validate_research_objective("  Renewable   energy in India  ")

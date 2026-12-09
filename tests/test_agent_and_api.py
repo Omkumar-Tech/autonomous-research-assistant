@@ -1,8 +1,12 @@
-"""Integration tests for autonomous agent adaptation, failure handling, and HTTP/SSE API."""
+"""Integration tests for autonomous agent adaptation, failure handling, HTTP/SSE, and Vercel WSGI."""
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import socket
+import subprocess
 import threading
 import time
 import unittest
@@ -11,26 +15,24 @@ from typing import Any
 from app.agent import ResearchJobManager
 from app.config import Settings
 from app.http_utils import http_request
-from app.security import AuthError, AuthenticatedUser
-from server import app as vercel_wsgi_app, create_app_state, create_server, create_wsgi_app
+from server import (
+    PID_FILE,
+    app as vercel_wsgi_app,
+    create_app_state,
+    create_server,
+    create_wsgi_app,
+)
 
 
-def _test_settings() -> Settings:
+def _test_settings(port: int = 0) -> Settings:
     return Settings(
-        port=0,
+        port=port,
         host="127.0.0.1",
         app_env="test",
         gemini_api_key="test-gemini-key",
-        gemini_model="gemini-2.5-flash",
+        gemini_model="gemini-3.5-flash-lite",
         google_search_api_key="",
         google_search_engine_id="",
-        firebase_web_api_key="test-fb-key",
-        firebase_auth_domain="test.firebaseapp.com",
-        firebase_project_id="test-proj",
-        firebase_storage_bucket="test-proj.appspot.com",
-        firebase_messaging_sender_id="123",
-        firebase_app_id="1:123:web:xyz",
-        firebase_enable_google_signin=False,
     )
 
 
@@ -127,10 +129,6 @@ class FakeGeminiClient:
         raise AssertionError(f"Unexpected prompt in FakeGeminiClient: {prompt[:120]}")
 
 
-def _mock_tools_success(**kwargs: Any) -> dict[str, Any]:
-    return {}
-
-
 class AgentAndApiTests(unittest.TestCase):
     def test_agent_executes_and_adapts_on_source_failure(self) -> None:
         settings = _test_settings()
@@ -182,7 +180,7 @@ class AgentAndApiTests(unittest.TestCase):
         )
         gemini = FakeGeminiClient(settings, trigger_adaptation=True)
         job = manager.create_job(
-            user_id="user_1",
+            user_id="public",
             objective="Research renewable energy developments in India",
             gemini_client=gemini,  # type: ignore[arg-type]
             background=False,
@@ -209,7 +207,7 @@ class AgentAndApiTests(unittest.TestCase):
         )
         gemini = FakeGeminiClient(settings, trigger_adaptation=True)
         job = manager.create_job(
-            user_id="user_1",
+            user_id="public",
             objective="Research renewable energy developments in India",
             gemini_client=gemini,  # type: ignore[arg-type]
             background=False,
@@ -218,16 +216,8 @@ class AgentAndApiTests(unittest.TestCase):
         self.assertEqual(job["report"]["sources"], [])
         self.assertEqual(job["report"]["keyFindings"], [])
 
-    def test_http_server_auth_isolation_and_sse_stream(self) -> None:
+    def test_http_server_endpoints_and_sse_stream(self) -> None:
         settings = _test_settings()
-
-        def fake_verifier(token: str, _: Settings) -> AuthenticatedUser:
-            if token == "token-user-a":
-                return AuthenticatedUser(uid="user-a", email="a@example.com", email_verified=True)
-            if token == "token-user-b":
-                return AuthenticatedUser(uid="user-b", email="b@example.com", email_verified=True)
-            raise AuthError("Invalid token", status_code=401)
-
         tool_overrides = {
             "web_search": lambda **_: {
                 "ok": True,
@@ -244,7 +234,6 @@ class AgentAndApiTests(unittest.TestCase):
 
         state = create_app_state(
             settings=settings,
-            token_verifier=fake_verifier,
             gemini_factory=lambda s: FakeGeminiClient(s, trigger_adaptation=False),  # type: ignore[return-value]
             tool_overrides=tool_overrides,
         )
@@ -255,7 +244,6 @@ class AgentAndApiTests(unittest.TestCase):
         base = f"http://127.0.0.1:{port}"
 
         try:
-            # Public health & config
             health = http_request("GET", f"{base}/api/health")
             self.assertEqual(health.status_code, 200)
             self.assertTrue(health.json()["geminiConfigured"])
@@ -264,55 +252,29 @@ class AgentAndApiTests(unittest.TestCase):
             self.assertEqual(pub.status_code, 200)
             self.assertNotIn("test-gemini-key", pub.text())
 
-            # Sensitive files must NOT be served statically
             self.assertEqual(http_request("GET", f"{base}/server.py").status_code, 404)
             self.assertEqual(http_request("GET", f"{base}/.env.example").status_code, 404)
             self.assertEqual(http_request("GET", f"{base}/index.html").status_code, 200)
 
-            # Unauthenticated request rejected
-            unauth = http_request(
-                "POST",
-                f"{base}/api/research/start",
-                json_body={"objective": "Research solar energy in India"},
-            )
-            self.assertEqual(unauth.status_code, 401)
-
-            # Authenticated analyze
             analyze = http_request(
                 "POST",
                 f"{base}/api/research/analyze",
-                headers={"Authorization": "Bearer token-user-a"},
                 json_body={"objective": "Research renewable energy developments in India"},
             )
             self.assertEqual(analyze.status_code, 200)
             self.assertFalse(analyze.json()["needsClarification"])
 
-            # Start research as User A
             started = http_request(
                 "POST",
                 f"{base}/api/research/start",
-                headers={"Authorization": "Bearer token-user-a"},
                 json_body={"objective": "Research renewable energy developments in India"},
             )
             self.assertEqual(started.status_code, 202)
             job_id = started.json()["jobId"]
 
-            # User B cannot access User A's job
-            forbidden = http_request(
-                "GET",
-                f"{base}/api/research/{job_id}",
-                headers={"Authorization": "Bearer token-user-b"},
-            )
-            self.assertEqual(forbidden.status_code, 404)
-
-            # Wait briefly for background job completion and verify User A gets full report
             final_job: dict[str, Any] = {}
             for _ in range(30):
-                res = http_request(
-                    "GET",
-                    f"{base}/api/research/{job_id}",
-                    headers={"Authorization": "Bearer token-user-a"},
-                )
+                res = http_request("GET", f"{base}/api/research/{job_id}")
                 final_job = res.json()["job"]
                 if final_job["status"] in {"completed", "completed_with_limitations", "failed"}:
                     break
@@ -321,12 +283,7 @@ class AgentAndApiTests(unittest.TestCase):
             self.assertEqual(final_job["status"], "completed")
             self.assertIsNotNone(final_job["report"])
 
-            # SSE stream returns snapshot + end cleanly
-            sse = http_request(
-                "GET",
-                f"{base}/api/research/{job_id}/stream",
-                headers={"Authorization": "Bearer token-user-a"},
-            )
+            sse = http_request("GET", f"{base}/api/research/{job_id}/stream")
             self.assertEqual(sse.status_code, 200)
             self.assertIn("text/event-stream", sse.headers.get("content-type", ""))
             self.assertIn("event: end", sse.text())
@@ -335,9 +292,6 @@ class AgentAndApiTests(unittest.TestCase):
             server.server_close()
 
     def test_server_prevents_duplicate_launch_and_supports_clean_restart(self) -> None:
-        import os
-        import subprocess
-
         settings = _test_settings()
         state = create_app_state(settings=settings)
         server1 = create_server(state)
@@ -366,24 +320,7 @@ class AgentAndApiTests(unittest.TestCase):
             server1.shutdown()
             server1.server_close()
 
-        # Verify restarting on the exact same port succeeds cleanly after shutdown
-        restarted_settings = Settings(
-            port=port,
-            host="127.0.0.1",
-            app_env="test",
-            gemini_api_key="",
-            gemini_model="gemini-2.5-flash",
-            google_search_api_key="",
-            google_search_engine_id="",
-            firebase_web_api_key="",
-            firebase_auth_domain="",
-            firebase_project_id="",
-            firebase_storage_bucket="",
-            firebase_messaging_sender_id="",
-            firebase_app_id="",
-            firebase_enable_google_signin=False,
-        )
-        server2 = create_server(create_app_state(settings=restarted_settings))
+        server2 = create_server(create_app_state(settings=_test_settings(port=port)))
         thread2 = threading.Thread(target=server2.serve_forever, daemon=True)
         thread2.start()
         try:
@@ -395,11 +332,6 @@ class AgentAndApiTests(unittest.TestCase):
             server2.server_close()
 
     def test_stop_flag_stops_running_subprocess_and_cleans_pid_file(self) -> None:
-        import os
-        import socket
-        import subprocess
-        from server import PID_FILE
-
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             free_port = sock.getsockname()[1]
@@ -443,14 +375,11 @@ class AgentAndApiTests(unittest.TestCase):
                 proc.stderr.close()
 
     def test_wsgi_app_entrypoint_handles_serverless_research(self) -> None:
-        import io
-
         self.assertTrue(callable(vercel_wsgi_app))
 
         settings = _test_settings()
         state = create_app_state(
             settings=settings,
-            token_verifier=lambda tok, _: AuthenticatedUser(uid="wsgi-user", email="u@example.com"),
             gemini_factory=lambda s: FakeGeminiClient(s, trigger_adaptation=False),  # type: ignore[return-value]
             tool_overrides={
                 "web_search": lambda **_: {
@@ -474,14 +403,12 @@ class AgentAndApiTests(unittest.TestCase):
             captured["status"] = status
             captured["headers"] = dict(headers)
 
-        # GET /api/health
         body_chunks = list(
             wsgi_app({"REQUEST_METHOD": "GET", "PATH_INFO": "/api/health", "QUERY_STRING": ""}, start_response)
         )
         self.assertTrue(captured["status"].startswith("200"))
         self.assertEqual(json.loads(b"".join(body_chunks))["status"], "ok")
 
-        # POST /api/research/start runs synchronously in serverless WSGI mode
         payload = json.dumps({"objective": "Research renewable energy developments in India"}).encode("utf-8")
         res_chunks = list(
             wsgi_app(
@@ -489,7 +416,6 @@ class AgentAndApiTests(unittest.TestCase):
                     "REQUEST_METHOD": "POST",
                     "PATH_INFO": "/api/research/start",
                     "QUERY_STRING": "",
-                    "HTTP_AUTHORIZATION": "Bearer valid-token",
                     "CONTENT_LENGTH": str(len(payload)),
                     "wsgi.input": io.BytesIO(payload),
                 },

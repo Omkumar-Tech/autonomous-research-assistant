@@ -1,16 +1,10 @@
-"""Security helpers: input validation, SSRF protection, and Firebase ID token verification."""
+"""Security helpers: input validation and SSRF protection."""
 
 from __future__ import annotations
 
 import ipaddress
 import socket
-import urllib.error
-from dataclasses import dataclass
-from typing import Any
 from urllib.parse import urlparse
-
-from app.config import Settings
-from app.http_utils import http_request
 
 MAX_OBJECTIVE_LENGTH = 2000
 MIN_OBJECTIVE_LENGTH = 8
@@ -20,23 +14,6 @@ BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal", "metadata"}
 
 class SecurityValidationError(ValueError):
     """Raised when user input or external URL fails security checks."""
-
-
-class AuthError(Exception):
-    """Raised when authentication fails or is unconfigured."""
-
-    def __init__(self, message: str, status_code: int = 401) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-
-
-@dataclass(frozen=True)
-class AuthenticatedUser:
-    """Verified Firebase user identity."""
-
-    uid: str
-    email: str
-    email_verified: bool = False
 
 
 def validate_research_objective(objective: str) -> str:
@@ -131,43 +108,3 @@ def validate_external_url(url: str, resolve_dns: bool = True) -> str:
             )
 
     return trimmed
-
-
-def verify_firebase_id_token(id_token: str, settings: Settings) -> AuthenticatedUser:
-    """Verify a Firebase Auth ID token using Firebase Identity Toolkit lookup."""
-    if not settings.firebase_configured:
-        raise AuthError(
-            "Firebase Authentication is not configured on the server. Set FIREBASE_* variables in .env.",
-            status_code=503,
-        )
-    if not id_token or len(id_token) > 8192:
-        raise AuthError("Missing or malformed Firebase ID token.", status_code=401)
-
-    endpoint = (
-        "https://identitytoolkit.googleapis.com/v1/accounts:lookup"
-        f"?key={settings.firebase_web_api_key}"
-    )
-    try:
-        response = http_request("POST", endpoint, json_body={"idToken": id_token}, timeout=10.0)
-    except (urllib.error.URLError, OSError) as exc:
-        raise AuthError(f"Unable to reach Firebase Auth verification service: {exc}", 503) from exc
-
-    if response.status_code != 200:
-        raise AuthError("Invalid or expired authentication session. Please log in again.", 401)
-
-    payload: dict[str, Any] = response.json()
-    users = payload.get("users") or []
-    if not users:
-        raise AuthError("Authenticated user record not found.", 401)
-
-    user = users[0]
-    uid = user.get("localId", "")
-    email = user.get("email", "")
-    if not uid:
-        raise AuthError("Invalid user identity in Firebase token.", 401)
-
-    return AuthenticatedUser(
-        uid=uid,
-        email=email,
-        email_verified=bool(user.get("emailVerified", False)),
-    )
