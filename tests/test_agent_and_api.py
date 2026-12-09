@@ -12,7 +12,7 @@ from app.agent import ResearchJobManager
 from app.config import Settings
 from app.http_utils import http_request
 from app.security import AuthError, AuthenticatedUser
-from server import create_app_state, create_server
+from server import app as vercel_wsgi_app, create_app_state, create_server, create_wsgi_app
 
 
 def _test_settings() -> Settings:
@@ -441,6 +441,65 @@ class AgentAndApiTests(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_wsgi_app_entrypoint_handles_serverless_research(self) -> None:
+        import io
+
+        self.assertTrue(callable(vercel_wsgi_app))
+
+        settings = _test_settings()
+        state = create_app_state(
+            settings=settings,
+            token_verifier=lambda tok, _: AuthenticatedUser(uid="wsgi-user", email="u@example.com"),
+            gemini_factory=lambda s: FakeGeminiClient(s, trigger_adaptation=False),  # type: ignore[return-value]
+            tool_overrides={
+                "web_search": lambda **_: {
+                    "ok": True,
+                    "results": [{"title": "Solar India", "url": "https://example.org/india-energy", "snippet": "Growth."}],
+                },
+                "fetch_webpage": lambda url: {
+                    "ok": True,
+                    "url": url,
+                    "title": "Solar India",
+                    "excerpt": "India solar capacity growth report.",
+                },
+                "search_wikipedia": lambda **_: {"ok": True, "results": []},
+            },
+        )
+        wsgi_app = create_wsgi_app(state)
+
+        captured: dict[str, Any] = {}
+
+        def start_response(status: str, headers: list[tuple[str, str]]) -> None:
+            captured["status"] = status
+            captured["headers"] = dict(headers)
+
+        # GET /api/health
+        body_chunks = list(
+            wsgi_app({"REQUEST_METHOD": "GET", "PATH_INFO": "/api/health", "QUERY_STRING": ""}, start_response)
+        )
+        self.assertTrue(captured["status"].startswith("200"))
+        self.assertEqual(json.loads(b"".join(body_chunks))["status"], "ok")
+
+        # POST /api/research/start runs synchronously in serverless WSGI mode
+        payload = json.dumps({"objective": "Research renewable energy developments in India"}).encode("utf-8")
+        res_chunks = list(
+            wsgi_app(
+                {
+                    "REQUEST_METHOD": "POST",
+                    "PATH_INFO": "/api/research/start",
+                    "QUERY_STRING": "",
+                    "HTTP_AUTHORIZATION": "Bearer valid-token",
+                    "CONTENT_LENGTH": str(len(payload)),
+                    "wsgi.input": io.BytesIO(payload),
+                },
+                start_response,
+            )
+        )
+        self.assertTrue(captured["status"].startswith("200"))
+        data = json.loads(b"".join(res_chunks))
+        self.assertEqual(data["job"]["status"], "completed")
+        self.assertIsNotNone(data["job"]["report"])
 
 
 if __name__ == "__main__":

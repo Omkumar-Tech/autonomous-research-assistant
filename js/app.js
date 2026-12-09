@@ -458,7 +458,10 @@ async function handleNewResearchSubmit(event) {
 
     renderExecutionView(job);
     setActiveView("execution");
-    watchJobStream(job.jobId, idToken);
+    const isTerminal = ["completed", "completed_with_limitations", "failed"].includes(job.status);
+    if (!isTerminal) {
+      watchJobStream(job.jobId, idToken);
+    }
   } catch (err) {
     showNewResearchError(err.message || "Unable to start research session.");
   } finally {
