@@ -1,4 +1,4 @@
-"""Google Gemini API client using REST (supports JSON generation & function calling)."""
+"""Google Gemini API client using REST (supports structured JSON generation and safe retries)."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ from typing import Any
 
 from app.config import Settings
 from app.http_utils import http_request
+from app.security import sanitize_error_message
 
 
 class GeminiError(Exception):
     """Raised when the Gemini API is unconfigured or returns an error."""
 
     def __init__(self, message: str, status_code: int = 502) -> None:
-        super().__init__(message)
+        super().__init__(sanitize_error_message(message))
         self.status_code = status_code
 
 
@@ -48,14 +49,13 @@ class GeminiClient:
         *,
         contents: list[dict[str, Any]],
         system_instruction: str | None = None,
-        tools: list[dict[str, Any]] | None = None,
         response_mime_type: str | None = None,
         temperature: float = 0.2,
     ) -> dict[str, Any]:
-        """Call Gemini generateContent endpoint and return raw JSON response."""
+        """Call Gemini generateContent endpoint with bounded retry on transient 429/503/network errors."""
         if not self.configured:
             raise GeminiError(
-                "GEMINI_API_KEY is not configured. Add a valid key to .env on the server.",
+                "GEMINI_API_KEY is not configured. Add a valid key to server environment variables.",
                 status_code=503,
             )
 
@@ -66,8 +66,6 @@ class GeminiClient:
         }
         if system_instruction:
             payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-        if tools:
-            payload["tools"] = tools
         if response_mime_type:
             payload["generationConfig"]["responseMimeType"] = response_mime_type
 
@@ -80,7 +78,7 @@ class GeminiClient:
                     url,
                     headers={"x-goog-api-key": self.settings.gemini_api_key},
                     json_body=payload,
-                    timeout=45.0,
+                    timeout=35.0,
                     max_bytes=2_000_000,
                 )
             except (urllib.error.URLError, OSError) as exc:
@@ -106,7 +104,13 @@ class GeminiClient:
             code = 503 if resp.status_code in {401, 403, 429} else 502
             raise GeminiError(f"Gemini API error ({resp.status_code}): {detail}", status_code=code)
 
-        return resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise GeminiError(f"Gemini returned malformed JSON response: {exc}") from exc
+        if not isinstance(data, dict):
+            raise GeminiError("Gemini response payload was not a JSON object.")
+        return data
 
     def generate_json(
         self,
@@ -139,14 +143,5 @@ class GeminiClient:
         if not candidates:
             raise GeminiError("Gemini returned no candidate responses.")
         parts = candidates[0].get("content", {}).get("parts") or []
-        texts = [p.get("text", "") for p in parts if "text" in p]
+        texts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p]
         return "\n".join(t for t in texts if t).strip()
-
-    @staticmethod
-    def extract_function_calls(response: dict[str, Any]) -> list[dict[str, Any]]:
-        """Extract any functionCall blocks from the first Gemini candidate."""
-        candidates = response.get("candidates") or []
-        if not candidates:
-            return []
-        parts = candidates[0].get("content", {}).get("parts") or []
-        return [p["functionCall"] for p in parts if "functionCall" in p]

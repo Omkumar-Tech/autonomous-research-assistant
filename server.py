@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -11,7 +12,7 @@ import signal
 import socket
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,9 +24,18 @@ from app.agent import ResearchJobManager, analyze_objective_clarity
 from app.config import ROOT_DIR, Settings, load_settings
 from app.gemini_client import GeminiClient, GeminiError
 from app.security import (
+    SESSION_COOKIE_NAME,
     SecurityValidationError,
+    SlidingWindowRateLimiter,
+    generate_client_id,
+    generate_job_token,
+    hash_job_token,
+    is_same_origin,
+    sanitize_error_message,
+    sign_client_id,
     validate_clarifications,
     validate_research_objective,
+    verify_signed_client_cookie,
 )
 
 STATIC_ROOT = ROOT_DIR.resolve()
@@ -33,10 +43,10 @@ PID_FILE = ROOT_DIR / ".ara_server.pid"
 ALLOWED_STATIC_PREFIXES = ("css/", "js/")
 ALLOWED_ROOT_FILES = {"index.html", "favicon.svg"}
 MAX_BODY_BYTES = 64_000
-PUBLIC_USER_ID = "public"
 
 JOB_ROUTE_RE = re.compile(r"^/api/research/(res_[a-f0-9]+)$")
 JOB_STREAM_RE = re.compile(r"^/api/research/(res_[a-f0-9]+)/stream$")
+JOB_CANCEL_RE = re.compile(r"^/api/research/(res_[a-f0-9]+)/cancel$")
 
 
 class ARAThreadingHTTPServer(ThreadingHTTPServer):
@@ -62,19 +72,27 @@ class AppState:
     settings: Settings
     job_manager: ResearchJobManager
     gemini_factory: Callable[[Settings], GeminiClient]
+    rate_limiter: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(max_requests=20, window_seconds=60.0)
+    )
 
 
 def create_app_state(
     settings: Settings | None = None,
     gemini_factory: Callable[[Settings], GeminiClient] | None = None,
     tool_overrides: dict[str, Callable[..., dict[str, Any]]] | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> AppState:
     """Create wired application state for production or tests."""
     resolved = settings or load_settings()
+    limiter = rate_limiter or SlidingWindowRateLimiter(
+        max_requests=resolved.rate_limit_per_minute, window_seconds=60.0
+    )
     return AppState(
         settings=resolved,
         job_manager=ResearchJobManager(resolved, tool_overrides=tool_overrides),
         gemini_factory=gemini_factory or GeminiClient,
+        rate_limiter=limiter,
     )
 
 
@@ -95,16 +113,27 @@ def _security_headers() -> list[tuple[str, str]]:
         ("X-Content-Type-Options", "nosniff"),
         ("X-Frame-Options", "DENY"),
         ("Referrer-Policy", "strict-origin-when-cross-origin"),
+        (
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'self'",
+        ),
     ]
 
 
-def _json_response(status_code: int, payload: dict[str, Any]) -> tuple[int, list[tuple[str, str]], bytes]:
+def _json_response(
+    status_code: int,
+    payload: dict[str, Any],
+    extra_headers: list[tuple[str, str]] | None = None,
+) -> tuple[int, list[tuple[str, str]], bytes]:
     body = json.dumps(payload).encode("utf-8")
     headers = [
         ("Content-Type", "application/json; charset=utf-8"),
         ("Content-Length", str(len(body))),
         ("Cache-Control", "no-store"),
         *_security_headers(),
+        *(extra_headers or []),
     ]
     return status_code, headers, body
 
@@ -121,7 +150,20 @@ def _parse_json_bytes(raw: bytes) -> dict[str, Any]:
     return data
 
 
-def _static_response(path: str) -> tuple[int, list[tuple[str, str]], bytes]:
+def _build_session_cookie_header(client_id: str, settings: Settings) -> tuple[str, str]:
+    signed = sign_client_id(client_id, settings.session_secret)
+    parts = [f"{SESSION_COOKIE_NAME}={signed}", "HttpOnly", "SameSite=Lax", "Path=/"]
+    if settings.is_production:
+        parts.append("Secure")
+    return ("Set-Cookie", "; ".join(parts))
+
+
+def _static_response(
+    path: str,
+    *,
+    if_none_match: str = "",
+    extra_headers: list[tuple[str, str]] | None = None,
+) -> tuple[int, list[tuple[str, str]], bytes]:
     file_path = _safe_static_path(path)
     if file_path is None:
         if "." not in Path(path).name:
@@ -138,11 +180,27 @@ def _static_response(path: str) -> tuple[int, list[tuple[str, str]], bytes]:
         mime_type = "text/html; charset=utf-8"
     elif file_path.suffix == ".svg":
         mime_type = "image/svg+xml"
+
     content = file_path.read_bytes()
+    etag = f'W/"{hashlib.sha256(content).hexdigest()[:16]}"'
+    cache_control = "no-cache" if file_path.suffix == ".html" else "public, max-age=300"
+
+    if if_none_match and etag in if_none_match:
+        headers = [
+            ("ETag", etag),
+            ("Cache-Control", cache_control),
+            *_security_headers(),
+            *(extra_headers or []),
+        ]
+        return 304, headers, b""
+
     headers = [
         ("Content-Type", mime_type or "application/octet-stream"),
         ("Content-Length", str(len(content))),
+        ("ETag", etag),
+        ("Cache-Control", cache_control),
         *_security_headers(),
+        *(extra_headers or []),
     ]
     return 200, headers, content
 
@@ -152,12 +210,19 @@ def dispatch_request(
     *,
     method: str,
     raw_path: str,
+    headers_map: dict[str, str] | None = None,
+    client_ip: str = "local",
     body_bytes: bytes = b"",
     serverless: bool = False,
 ) -> tuple[int, list[tuple[str, str]], bytes]:
-    """Handle standard HTTP GET/POST routes for both WSGI (Vercel) and HTTPServer."""
+    """Handle HTTP GET/POST routes for both WSGI (Vercel) and HTTPServer."""
+    hdrs = {k.lower(): v for k, v in (headers_map or {}).items()}
     path = urlparse(raw_path).path
     upper_method = method.upper()
+
+    cookie_hdr = hdrs.get("cookie", "")
+    client_id = verify_signed_client_cookie(cookie_hdr, state.settings.session_secret)
+    job_token = hdrs.get("x-ara-job-token", "").strip()
 
     if upper_method == "GET":
         if path == "/api/health":
@@ -170,22 +235,66 @@ def dispatch_request(
                 },
             )
         if path == "/api/public-config":
-            return _json_response(200, state.settings.public_config())
+            extra: list[tuple[str, str]] = []
+            if client_id is None:
+                extra.append(_build_session_cookie_header(generate_client_id(), state.settings))
+            return _json_response(200, state.settings.public_config(), extra_headers=extra)
 
         job_match = JOB_ROUTE_RE.match(path)
         if job_match:
-            job = state.job_manager.get_job(job_match.group(1), PUBLIC_USER_ID)
+            if client_id is None and not job_token:
+                return _json_response(
+                    401, {"error": "Session cookie or X-ARA-Job-Token header required."}
+                )
+            job = state.job_manager.get_job(job_match.group(1), client_id, job_token=job_token)
             if job is None:
                 return _json_response(404, {"error": "Research session not found."})
             return _json_response(200, {"job": job})
 
         if path.startswith("/api/"):
             return _json_response(404, {"error": "API endpoint not found."})
-        return _static_response(path)
+
+        extra_static: list[tuple[str, str]] = []
+        if client_id is None and path in {"/", "/index.html"}:
+            extra_static.append(_build_session_cookie_header(generate_client_id(), state.settings))
+        return _static_response(
+            path,
+            if_none_match=hdrs.get("if-none-match", ""),
+            extra_headers=extra_static,
+        )
 
     if upper_method == "POST":
+        if not is_same_origin(
+            hdrs.get("origin", ""),
+            hdrs.get("host", ""),
+            hdrs.get("x-forwarded-host", ""),
+        ):
+            return _json_response(403, {"error": "Cross-origin POST requests are not allowed."})
+
+        cancel_match = JOB_CANCEL_RE.match(path)
+        if cancel_match:
+            if client_id is None and not job_token:
+                return _json_response(
+                    401, {"error": "Session cookie or X-ARA-Job-Token header required."}
+                )
+            cancelled = state.job_manager.cancel_job(
+                cancel_match.group(1), client_id, job_token=job_token
+            )
+            if cancelled is None:
+                return _json_response(404, {"error": "Research session not found."})
+            return _json_response(200, {"job": cancelled})
+
         if path not in {"/api/research/analyze", "/api/research/start"}:
             return _json_response(404, {"error": "API endpoint not found."})
+
+        rate_key = f"{client_id or client_ip}:{path}"
+        allowed, retry_after = state.rate_limiter.allow(rate_key)
+        if not allowed:
+            return _json_response(
+                429,
+                {"error": "Rate limit exceeded. Please wait briefly before starting more requests."},
+                extra_headers=[("Retry-After", str(retry_after))],
+            )
 
         try:
             body = _parse_json_bytes(body_bytes)
@@ -203,20 +312,33 @@ def dispatch_request(
                     "GEMINI_API_KEY is not configured. Add it to server environment variables.",
                     status_code=503,
                 )
+
+            extra_headers: list[tuple[str, str]] = []
+            owner_id = client_id
+            if owner_id is None:
+                owner_id = generate_client_id()
+                extra_headers.append(_build_session_cookie_header(owner_id, state.settings))
+
+            new_job_token = generate_job_token()
             run_async = not serverless and os.getenv("VERCEL") != "1"
             job = state.job_manager.create_job(
-                user_id=PUBLIC_USER_ID,
+                user_id=owner_id,
                 objective=objective,
                 clarifications=clarifications,
                 gemini_client=gemini,
+                token_hash=hash_job_token(new_job_token),
                 background=run_async,
             )
             status = 202 if run_async else 200
-            return _json_response(status, {"jobId": job["jobId"], "job": job})
+            return _json_response(
+                status,
+                {"jobId": job["jobId"], "jobToken": new_job_token, "job": job},
+                extra_headers=extra_headers,
+            )
         except SecurityValidationError as exc:
-            return _json_response(400, {"error": str(exc)})
+            return _json_response(400, {"error": sanitize_error_message(str(exc))})
         except GeminiError as exc:
-            return _json_response(exc.status_code, {"error": str(exc)})
+            return _json_response(exc.status_code, {"error": sanitize_error_message(str(exc))})
 
     return _json_response(405, {"error": "Method not allowed."})
 
@@ -229,6 +351,9 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             print(f"[ARA] {self.address_string()} - {format % args}")
+
+        def _headers_dict(self) -> dict[str, str]:
+            return {k.lower(): v for k, v in self.headers.items()}
 
         def _write_response(
             self, status_code: int, headers: list[tuple[str, str]], body: bytes
@@ -245,7 +370,16 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             self._write_response(status, headers, body)
 
         def _stream_job_events(self, job_id: str) -> None:
-            q = state.job_manager.subscribe(job_id, PUBLIC_USER_ID)
+            hdrs = self._headers_dict()
+            client_id = verify_signed_client_cookie(
+                hdrs.get("cookie", ""), state.settings.session_secret
+            )
+            job_token = hdrs.get("x-ara-job-token", "").strip()
+            if client_id is None and not job_token:
+                self._send_json(401, {"error": "Session cookie or X-ARA-Job-Token header required."})
+                return
+
+            q = state.job_manager.subscribe(job_id, client_id, job_token=job_token)
             if q is None:
                 self._send_json(404, {"error": "Research session not found."})
                 return
@@ -300,27 +434,37 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 state,
                 method="GET",
                 raw_path=self.path,
+                headers_map=self._headers_dict(),
+                client_ip=self.client_address[0],
                 serverless=False,
             )
             self._write_response(status, headers, body)
 
         def do_POST(self) -> None:  # noqa: N802
+            body_bytes = b""
+            path = urlparse(self.path).path
+            is_cancel = bool(JOB_CANCEL_RE.match(path))
+
             try:
                 length_hdr = self.headers.get("Content-Length")
-                if not length_hdr:
+                if length_hdr:
+                    content_length = int(length_hdr)
+                    if content_length < 0 or content_length > MAX_BODY_BYTES:
+                        raise SecurityValidationError("Request body size out of allowed bounds.")
+                    if content_length > 0:
+                        body_bytes = self.rfile.read(content_length)
+                elif not is_cancel:
                     raise SecurityValidationError("Request body is required.")
-                content_length = int(length_hdr)
-                if content_length <= 0 or content_length > MAX_BODY_BYTES:
-                    raise SecurityValidationError("Request body size out of allowed bounds.")
-                body_bytes = self.rfile.read(content_length)
             except (ValueError, SecurityValidationError) as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(400, {"error": sanitize_error_message(str(exc))})
                 return
 
             status, headers, body = dispatch_request(
                 state,
                 method="POST",
                 raw_path=self.path,
+                headers_map=self._headers_dict(),
+                client_ip=self.client_address[0],
                 body_bytes=body_bytes,
                 serverless=False,
             )
@@ -340,6 +484,12 @@ def create_wsgi_app(state: AppState | None = None) -> Callable[..., Iterable[byt
         if query:
             raw_path = f"{raw_path}?{query}"
 
+        headers_map: dict[str, str] = {}
+        for key, value in environ.items():
+            if key.startswith("HTTP_") and isinstance(value, str):
+                hdr_name = key[5:].replace("_", "-").lower()
+                headers_map[hdr_name] = value
+
         body_bytes = b""
         if method.upper() == "POST":
             try:
@@ -354,6 +504,8 @@ def create_wsgi_app(state: AppState | None = None) -> Callable[..., Iterable[byt
             app_state,
             method=method,
             raw_path=raw_path,
+            headers_map=headers_map,
+            client_ip=str(environ.get("REMOTE_ADDR", "vercel")),
             body_bytes=body_bytes,
             serverless=True,
         )

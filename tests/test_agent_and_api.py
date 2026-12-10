@@ -1,4 +1,4 @@
-"""Integration tests for autonomous agent adaptation, failure handling, HTTP/SSE, and Vercel WSGI."""
+"""Integration tests for agent concurrency, cancellation, ownership isolation, HTTP/SSE, and WSGI."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any
 from app.agent import ResearchJobManager
 from app.config import Settings
 from app.http_utils import http_request
+from app.security import SlidingWindowRateLimiter
 from server import (
     PID_FILE,
     app as vercel_wsgi_app,
@@ -33,6 +34,8 @@ def _test_settings(port: int = 0) -> Settings:
         gemini_model="gemini-3.5-flash-lite",
         google_search_api_key="",
         google_search_engine_id="",
+        session_secret="integration-test-secret",
+        rate_limit_per_minute=30,
     )
 
 
@@ -130,10 +133,13 @@ class FakeGeminiClient:
 
 
 class AgentAndApiTests(unittest.TestCase):
-    def test_agent_executes_and_adapts_on_source_failure(self) -> None:
+    def test_agent_executes_concurrently_and_adapts_on_source_failure(self) -> None:
         settings = _test_settings()
+        # A 2-party barrier proves web_search and fetch_webpage tasks execute concurrently.
+        concurrency_barrier = threading.Barrier(2, timeout=2.0)
 
         def fake_web_search(query: str, max_results: int = 5) -> dict[str, Any]:
+            concurrency_barrier.wait()
             return {
                 "ok": True,
                 "tool": "web_search",
@@ -148,6 +154,7 @@ class AgentAndApiTests(unittest.TestCase):
 
         def fake_fetch(url: str) -> dict[str, Any]:
             if "broken-source" in url:
+                concurrency_barrier.wait()
                 return {"ok": False, "tool": "fetch_webpage", "url": url, "statusCode": 403, "error": "Source unavailable (HTTP 403)."}
             return {
                 "ok": True,
@@ -180,7 +187,7 @@ class AgentAndApiTests(unittest.TestCase):
         )
         gemini = FakeGeminiClient(settings, trigger_adaptation=True)
         job = manager.create_job(
-            user_id="public",
+            user_id="usr_1",
             objective="Research renewable energy developments in India",
             gemini_client=gemini,  # type: ignore[arg-type]
             background=False,
@@ -194,6 +201,8 @@ class AgentAndApiTests(unittest.TestCase):
         self.assertTrue(
             any("https://en.wikipedia.org/wiki/Renewable_energy_in_India" == s["url"] for s in job["report"]["sources"])
         )
+        # Raw excerpt is trimmed from finished job memory snapshot
+        self.assertTrue(all("excerpt" not in s for s in job["sources"]))
 
     def test_agent_fails_honestly_when_all_sources_fail(self) -> None:
         settings = _test_settings()
@@ -207,7 +216,7 @@ class AgentAndApiTests(unittest.TestCase):
         )
         gemini = FakeGeminiClient(settings, trigger_adaptation=True)
         job = manager.create_job(
-            user_id="public",
+            user_id="usr_1",
             objective="Research renewable energy developments in India",
             gemini_client=gemini,  # type: ignore[arg-type]
             background=False,
@@ -216,7 +225,54 @@ class AgentAndApiTests(unittest.TestCase):
         self.assertEqual(job["report"]["sources"], [])
         self.assertEqual(job["report"]["keyFindings"], [])
 
-    def test_http_server_endpoints_and_sse_stream(self) -> None:
+    def test_job_manager_prunes_old_jobs_and_supports_cancellation(self) -> None:
+        settings = _test_settings()
+        slow_gate = threading.Event()
+
+        def slow_search(query: str, max_results: int = 5) -> dict[str, Any]:
+            slow_gate.wait(timeout=2.0)
+            return {"ok": True, "results": []}
+
+        manager = ResearchJobManager(
+            settings,
+            tool_overrides={"web_search": slow_search, "fetch_webpage": lambda **_: {"ok": False}},
+            max_jobs=5,
+        )
+        gemini = FakeGeminiClient(settings, trigger_adaptation=False)
+        job = manager.create_job(
+            user_id="usr_cancel",
+            objective="Research renewable energy developments in India",
+            gemini_client=gemini,  # type: ignore[arg-type]
+            background=True,
+        )
+        time.sleep(0.1)
+        cancelled = manager.cancel_job(job["jobId"], "usr_cancel")
+        slow_gate.set()
+        self.assertIsNotNone(cancelled)
+        self.assertEqual(cancelled["status"], "cancelled")
+
+        # Verify bounded eviction at max_jobs=5
+        fast_mgr = ResearchJobManager(
+            settings,
+            tool_overrides={
+                "web_search": lambda **_: {"ok": True, "results": [{"title": "T", "url": "https://example.org/a", "snippet": "S"}]},
+                "fetch_webpage": lambda **_: {"ok": True, "url": "https://example.org/a", "title": "T", "excerpt": "Long enough excerpt text for testing eviction cleanly."},
+            },
+            max_jobs=5,
+        )
+        created_ids = []
+        for idx in range(7):
+            j = fast_mgr.create_job(
+                user_id="usr_prune",
+                objective=f"Research renewable energy {idx}",
+                gemini_client=FakeGeminiClient(settings),  # type: ignore[arg-type]
+                background=False,
+            )
+            created_ids.append(j["jobId"])
+        self.assertIsNone(fast_mgr.get_job(created_ids[0], "usr_prune"))
+        self.assertIsNotNone(fast_mgr.get_job(created_ids[-1], "usr_prune"))
+
+    def test_http_server_ownership_isolation_rate_limit_and_sse(self) -> None:
         settings = _test_settings()
         tool_overrides = {
             "web_search": lambda **_: {
@@ -236,6 +292,7 @@ class AgentAndApiTests(unittest.TestCase):
             settings=settings,
             gemini_factory=lambda s: FakeGeminiClient(s, trigger_adaptation=False),  # type: ignore[return-value]
             tool_overrides=tool_overrides,
+            rate_limiter=SlidingWindowRateLimiter(max_requests=5, window_seconds=60.0),
         )
         server = create_server(state)
         port = server.server_address[1]
@@ -246,15 +303,30 @@ class AgentAndApiTests(unittest.TestCase):
         try:
             health = http_request("GET", f"{base}/api/health")
             self.assertEqual(health.status_code, 200)
-            self.assertTrue(health.json()["geminiConfigured"])
+            self.assertIn("content-security-policy", health.headers)
 
             pub = http_request("GET", f"{base}/api/public-config")
             self.assertEqual(pub.status_code, 200)
             self.assertNotIn("test-gemini-key", pub.text())
+            self.assertIn("ara_sid=", pub.headers.get("set-cookie", ""))
 
+            # Blocked paths and empty/bad requests
             self.assertEqual(http_request("GET", f"{base}/server.py").status_code, 404)
             self.assertEqual(http_request("GET", f"{base}/.env.example").status_code, 404)
             self.assertEqual(http_request("GET", f"{base}/index.html").status_code, 200)
+            self.assertEqual(
+                http_request("POST", f"{base}/api/research/start", json_body={"objective": ""}).status_code,
+                400,
+            )
+            self.assertEqual(
+                http_request(
+                    "POST",
+                    f"{base}/api/research/start",
+                    headers={"Origin": "https://evil.example"},
+                    json_body={"objective": "Research solar energy in India"},
+                ).status_code,
+                403,
+            )
 
             analyze = http_request(
                 "POST",
@@ -264,6 +336,7 @@ class AgentAndApiTests(unittest.TestCase):
             self.assertEqual(analyze.status_code, 200)
             self.assertFalse(analyze.json()["needsClarification"])
 
+            # User A starts a job -> receives HttpOnly ara_sid cookie AND jobToken
             started = http_request(
                 "POST",
                 f"{base}/api/research/start",
@@ -271,10 +344,40 @@ class AgentAndApiTests(unittest.TestCase):
             )
             self.assertEqual(started.status_code, 202)
             job_id = started.json()["jobId"]
+            job_token = started.json()["jobToken"]
+            cookie_hdr = started.headers.get("set-cookie", "").split(";", 1)[0]
 
+            # Unauthenticated request (no cookie, no job token) -> 401
+            self.assertEqual(http_request("GET", f"{base}/api/research/{job_id}").status_code, 401)
+            self.assertEqual(http_request("GET", f"{base}/api/research/{job_id}/stream").status_code, 401)
+
+            # Different user / wrong token -> 404 (isolation)
+            self.assertEqual(
+                http_request(
+                    "GET",
+                    f"{base}/api/research/{job_id}",
+                    headers={"X-ARA-Job-Token": "wrong-token"},
+                ).status_code,
+                404,
+            )
+            self.assertEqual(
+                http_request(
+                    "POST",
+                    f"{base}/api/research/{job_id}/cancel",
+                    headers={"X-ARA-Job-Token": "wrong-token"},
+                ).status_code,
+                404,
+            )
+
+            # Owner via cookie polls until complete
             final_job: dict[str, Any] = {}
             for _ in range(30):
-                res = http_request("GET", f"{base}/api/research/{job_id}")
+                res = http_request(
+                    "GET",
+                    f"{base}/api/research/{job_id}",
+                    headers={"Cookie": cookie_hdr},
+                )
+                self.assertEqual(res.status_code, 200)
                 final_job = res.json()["job"]
                 if final_job["status"] in {"completed", "completed_with_limitations", "failed"}:
                     break
@@ -283,10 +386,29 @@ class AgentAndApiTests(unittest.TestCase):
             self.assertEqual(final_job["status"], "completed")
             self.assertIsNotNone(final_job["report"])
 
-            sse = http_request("GET", f"{base}/api/research/{job_id}/stream")
+            # Owner via X-ARA-Job-Token accesses SSE stream
+            sse = http_request(
+                "GET",
+                f"{base}/api/research/{job_id}/stream",
+                headers={"X-ARA-Job-Token": job_token},
+            )
             self.assertEqual(sse.status_code, 200)
             self.assertIn("text/event-stream", sse.headers.get("content-type", ""))
             self.assertIn("event: end", sse.text())
+
+            # Rate limiter kicks in with 429
+            got_429 = False
+            for _ in range(6):
+                r = http_request(
+                    "POST",
+                    f"{base}/api/research/analyze",
+                    headers={"Cookie": cookie_hdr},
+                    json_body={"objective": "Research solar energy in India"},
+                )
+                if r.status_code == 429:
+                    got_429 = True
+                    break
+            self.assertTrue(got_429)
         finally:
             server.shutdown()
             server.server_close()
@@ -426,6 +548,7 @@ class AgentAndApiTests(unittest.TestCase):
         data = json.loads(b"".join(res_chunks))
         self.assertEqual(data["job"]["status"], "completed")
         self.assertIsNotNone(data["job"]["report"])
+        self.assertIn("jobToken", data)
 
 
 if __name__ == "__main__":

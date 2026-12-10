@@ -4,6 +4,7 @@
 
 import {
   analyzeObjective,
+  cancelResearchJob,
   fetchPublicConfig,
   fetchResearchJob,
   startResearch,
@@ -14,14 +15,25 @@ import { escapeHtml, renderSafeMarkdown } from "./markdown.js";
 const EXAMPLE_OBJECTIVE =
   "Research renewable energy developments in India and prepare a structured report.";
 const HISTORY_STORAGE_KEY = "ara_research_history_v1";
+const TERMINAL_STATUSES = new Set([
+  "completed",
+  "completed_with_limitations",
+  "failed",
+  "cancelled",
+]);
 
 const state = {
   publicConfig: null,
   sessions: [],
   activeJob: null,
   activeResult: null,
+  jobTokens: {},
   streamAbort: null,
   pendingClarifications: false,
+  lastLocalSaveMs: 0,
+  renderedLogJobId: null,
+  renderedLogIds: new Set(),
+  lastAnnouncedStepKey: "",
 };
 
 const el = (id) => document.getElementById(id);
@@ -46,8 +58,16 @@ function formatStatusLabel(status) {
     in_progress: "In Progress",
     pending: "Pending",
     failed: "Failed",
+    cancelled: "Cancelled",
   };
   return labels[status] || String(status || "Unknown");
+}
+
+function announceStatus(message) {
+  const box = el("sr-status-announcer");
+  if (box && message) {
+    box.textContent = message;
+  }
 }
 
 function showGlobalAlert(message) {
@@ -77,8 +97,14 @@ function loadSavedSessions() {
   }
 }
 
-function saveSessionLocally(job) {
+function saveSessionLocally(job, force = false) {
   if (!job?.jobId) return;
+  const now = Date.now();
+  if (!force && now - state.lastLocalSaveMs < 2500) {
+    return;
+  }
+  state.lastLocalSaveMs = now;
+
   const sessions = loadSavedSessions();
   const idx = sessions.findIndex((item) => item.jobId === job.jobId);
   if (idx >= 0) {
@@ -105,22 +131,37 @@ function setActiveView(viewName) {
     }
   }
   document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === viewName);
+    const isActive = btn.dataset.view === viewName;
+    btn.classList.toggle("active", isActive);
+    if (isActive) {
+      btn.setAttribute("aria-current", "page");
+    } else {
+      btn.removeAttribute("aria-current");
+    }
   });
-  closeMobileDrawer();
+  closeMobileDrawer({ restoreFocus: false });
   el("main-content")?.focus();
 }
 
 function openMobileDrawer() {
-  el("sidebar-nav").classList.add("open");
+  const sidebar = el("sidebar-nav");
+  sidebar.classList.add("open");
   el("sidebar-backdrop").classList.remove("hidden");
   el("mobile-menu-btn").setAttribute("aria-expanded", "true");
+  el("main-content").inert = true;
+  sidebar.querySelector(".nav-item")?.focus();
 }
 
-function closeMobileDrawer() {
-  el("sidebar-nav").classList.remove("open");
+function closeMobileDrawer({ restoreFocus = true } = {}) {
+  const sidebar = el("sidebar-nav");
+  const wasOpen = sidebar.classList.contains("open");
+  sidebar.classList.remove("open");
   el("sidebar-backdrop").classList.add("hidden");
   el("mobile-menu-btn").setAttribute("aria-expanded", "false");
+  el("main-content").inert = false;
+  if (wasOpen && restoreFocus) {
+    el("mobile-menu-btn")?.focus();
+  }
 }
 
 /* ==================== DASHBOARD & HISTORY ==================== */
@@ -178,7 +219,9 @@ function renderDashboard() {
     (s) => s.status === "completed" || s.status === "completed_with_limitations"
   ).length;
   const inProgress = sessions.filter((s) => s.status === "in_progress").length;
-  const failed = sessions.filter((s) => s.status === "failed").length;
+  const failed = sessions.filter(
+    (s) => s.status === "failed" || s.status === "cancelled"
+  ).length;
 
   el("stat-total").textContent = String(sessions.length);
   el("stat-completed").textContent = String(completed);
@@ -300,6 +343,7 @@ async function handleNewResearchSubmit(event) {
         el("clarification-box").classList.remove("hidden");
         el("start-research-label").textContent = "Confirm & Start Research";
         setNewResearchLoading(false);
+        el("clarify-0")?.focus();
         return;
       }
     }
@@ -314,9 +358,12 @@ async function handleNewResearchSubmit(event) {
         }
       });
 
-    const { job } = await startResearch(objective, clarifications);
+    const { job, jobToken } = await startResearch(objective, clarifications);
+    if (jobToken) {
+      state.jobTokens[job.jobId] = jobToken;
+    }
     state.activeJob = job;
-    saveSessionLocally(job);
+    saveSessionLocally(job, true);
 
     resetNewResearchForm();
     el("research-objective-input").value = "";
@@ -325,9 +372,8 @@ async function handleNewResearchSubmit(event) {
     renderExecutionView(job);
     setActiveView("execution");
 
-    const isTerminal = ["completed", "completed_with_limitations", "failed"].includes(job.status);
-    if (!isTerminal) {
-      watchJobStream(job.jobId);
+    if (!TERMINAL_STATUSES.has(job.status)) {
+      watchJobStream(job.jobId, jobToken || "");
     }
   } catch (err) {
     showNewResearchError(err.message || "Unable to start research session.");
@@ -337,7 +383,7 @@ async function handleNewResearchSubmit(event) {
 }
 
 /* ==================== EXECUTION VIEW & SSE STREAM ==================== */
-async function watchJobStream(jobId) {
+async function watchJobStream(jobId, jobToken) {
   if (state.streamAbort) {
     state.streamAbort.abort();
   }
@@ -351,21 +397,77 @@ async function watchJobStream(jobId) {
         if (eventData.job) {
           state.activeJob = eventData.job;
           renderExecutionView(state.activeJob);
-          saveSessionLocally(state.activeJob);
+          saveSessionLocally(state.activeJob, TERMINAL_STATUSES.has(state.activeJob.status));
         }
       },
-      controller.signal
+      controller.signal,
+      jobToken
     );
   } catch (err) {
     if (err.name === "AbortError") return;
     try {
-      const latest = await fetchResearchJob(jobId);
+      const latest = await fetchResearchJob(jobId, jobToken);
       state.activeJob = latest;
       renderExecutionView(latest);
-      saveSessionLocally(latest);
+      saveSessionLocally(latest, true);
     } catch (fallbackErr) {
       showGlobalAlert(`Live stream interrupted: ${fallbackErr.message}`);
     }
+  }
+}
+
+async function handleCancelResearch() {
+  const job = state.activeJob;
+  if (!job || TERMINAL_STATUSES.has(job.status)) return;
+  const cancelBtn = el("exec-cancel-btn");
+  cancelBtn.disabled = true;
+  try {
+    const token = state.jobTokens[job.jobId] || "";
+    const res = await cancelResearchJob(job.jobId, token);
+    if (state.streamAbort) {
+      state.streamAbort.abort();
+    }
+    if (res?.job) {
+      state.activeJob = res.job;
+      renderExecutionView(res.job);
+      saveSessionLocally(res.job, true);
+    }
+  } catch (err) {
+    showGlobalAlert(`Unable to cancel research: ${err.message}`);
+  } finally {
+    cancelBtn.disabled = false;
+  }
+}
+
+function renderActivityLogIncremental(jobId, logs) {
+  const logEl = el("live-activity-log");
+  if (state.renderedLogJobId !== jobId) {
+    state.renderedLogJobId = jobId;
+    state.renderedLogIds = new Set();
+    logEl.innerHTML = "";
+  }
+
+  let appended = false;
+  for (const entry of logs) {
+    const entryId = entry.id || `${entry.timestamp}-${entry.message}`;
+    if (state.renderedLogIds.has(entryId)) {
+      continue;
+    }
+    state.renderedLogIds.add(entryId);
+    const li = document.createElement("li");
+    li.className = `timeline-item level-${entry.level || "info"}`;
+    const timeSpan = document.createElement("span");
+    timeSpan.className = "timeline-time";
+    timeSpan.textContent = formatDateTime(entry.timestamp);
+    const msgSpan = document.createElement("span");
+    msgSpan.textContent = entry.message;
+    li.append(timeSpan, msgSpan);
+    logEl.appendChild(li);
+    appended = true;
+  }
+
+  if (appended) {
+    logEl.scrollTop = logEl.scrollHeight;
   }
 }
 
@@ -377,16 +479,23 @@ function renderExecutionView(job) {
   statusBadge.className = `status-badge status-${job.status || "in_progress"}`;
   statusBadge.textContent = formatStatusLabel(job.status);
 
-  const isTerminal = ["completed", "completed_with_limitations", "failed"].includes(job.status);
+  const isTerminal = TERMINAL_STATUSES.has(job.status);
   el("exec-status-subtitle").textContent = isTerminal
-    ? `Finished on ${formatDateTime(job.updatedAt)}`
+    ? `Finished (${formatStatusLabel(job.status)}) on ${formatDateTime(job.updatedAt)}`
     : "Agent is executing autonomous steps and tool calls...";
 
-  const viewReportBtn = el("exec-view-report-btn");
-  if (job.report) {
-    viewReportBtn.classList.remove("hidden");
-  } else {
-    viewReportBtn.classList.add("hidden");
+  el("exec-cancel-btn").classList.toggle("hidden", isTerminal);
+  el("exec-view-report-btn").classList.toggle("hidden", !job.report);
+
+  const announceKey = `${job.jobId}:${job.currentStep}:${job.status}`;
+  if (state.lastAnnouncedStepKey !== announceKey) {
+    state.lastAnnouncedStepKey = announceKey;
+    const activeStep = (job.steps || []).find((s) => s.id === job.currentStep);
+    if (isTerminal) {
+      announceStatus(`Research ${formatStatusLabel(job.status)}.`);
+    } else if (activeStep) {
+      announceStatus(`${activeStep.label}: ${formatStatusLabel(activeStep.status)}`);
+    }
   }
 
   const stepsEl = el("workflow-steps-list");
@@ -431,19 +540,7 @@ function renderExecutionView(job) {
       .join("");
   }
 
-  const logEl = el("live-activity-log");
-  const logs = job.activityLog || [];
-  logEl.innerHTML = logs
-    .map(
-      (entry) => `
-      <li class="timeline-item level-${escapeHtml(entry.level || "info")}">
-        <span class="timeline-time">${escapeHtml(formatDateTime(entry.timestamp))}</span>
-        <span>${escapeHtml(entry.message)}</span>
-      </li>
-    `
-    )
-    .join("");
-  logEl.scrollTop = logEl.scrollHeight;
+  renderActivityLogIncremental(job.jobId, job.activityLog || []);
 
   const sources = job.sources || [];
   el("exec-sources-count").textContent = String(sources.length);
@@ -570,6 +667,7 @@ function wireEvents() {
   });
 
   el("new-research-form").addEventListener("submit", handleNewResearchSubmit);
+  el("exec-cancel-btn").addEventListener("click", handleCancelResearch);
 
   el("exec-view-report-btn").addEventListener("click", () => {
     if (state.activeJob) {
@@ -584,6 +682,7 @@ function wireEvents() {
     try {
       await navigator.clipboard.writeText(text);
       el("copy-report-btn").textContent = "Copied!";
+      announceStatus("Report markdown copied to clipboard.");
       setTimeout(() => {
         el("copy-report-btn").textContent = "Copy Markdown";
       }, 1800);
@@ -596,10 +695,10 @@ function wireEvents() {
   el("history-status-filter").addEventListener("change", renderHistory);
 
   el("mobile-menu-btn").addEventListener("click", openMobileDrawer);
-  el("sidebar-backdrop").addEventListener("click", closeMobileDrawer);
+  el("sidebar-backdrop").addEventListener("click", () => closeMobileDrawer({ restoreFocus: true }));
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      closeMobileDrawer();
+      closeMobileDrawer({ restoreFocus: true });
     }
   });
 }

@@ -1,13 +1,17 @@
-"""Real external research tools with SSRF protection and structured failure handling."""
+"""Real external research tools with SSRF protection, TTL caching, concurrency, and explicit errors."""
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import re
+import threading
 import time
 import urllib.error
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
@@ -19,6 +23,51 @@ from app.security import SecurityValidationError, validate_external_url
 USER_AGENT = "AutonomousResearchAssistant/1.0 (+https://github.com)"
 MAX_RESPONSE_BYTES = 350_000
 MAX_EXCERPT_CHARS = 4500
+
+
+class _ToolCache:
+    """Thread-safe bounded LRU+TTL cache for external search/fetch responses."""
+
+    def __init__(self, max_entries: int = 128, ttl_seconds: float = 300.0) -> None:
+        self.max_entries = max_entries
+        self.ttl_seconds = ttl_seconds
+        self._store: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            expires_at, payload = entry
+            if now >= expires_at:
+                del self._store[key]
+                return None
+            self._store.move_to_end(key)
+            return copy.deepcopy(payload)
+
+    def set(self, key: str, payload: dict[str, Any]) -> None:
+        if not payload.get("ok"):
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._store[key] = (now + self.ttl_seconds, copy.deepcopy(payload))
+            self._store.move_to_end(key)
+            while len(self._store) > self.max_entries:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+_TOOL_CACHE = _ToolCache()
+
+
+def clear_tool_cache() -> None:
+    """Clear the shared tool response cache (primarily for tests)."""
+    _TOOL_CACHE.clear()
 
 
 class _ReadableTextParser(HTMLParser):
@@ -121,7 +170,7 @@ def _http_get_with_retry(
     *,
     headers: dict[str, str] | None = None,
     params: dict[str, Any] | None = None,
-    timeout: float = 12.0,
+    timeout: float = 10.0,
     max_attempts: int = 2,
 ) -> HttpResponse:
     """Perform a GET request with bounded retry on transient 429/5xx/network errors."""
@@ -136,13 +185,13 @@ def _http_get_with_retry(
                 timeout=timeout,
             )
             if resp.status_code in {429, 500, 502, 503, 504} and attempt + 1 < max_attempts:
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(0.8 * (attempt + 1))
                 continue
             return resp
         except (urllib.error.URLError, OSError) as exc:
             last_exc = exc
             if attempt + 1 < max_attempts:
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(0.8 * (attempt + 1))
                 continue
             raise
     assert last_exc is not None
@@ -204,7 +253,7 @@ def _search_google_custom(
                 "q": query,
                 "num": limit,
             },
-            timeout=12.0,
+            timeout=10.0,
         )
     except (urllib.error.URLError, OSError) as exc:
         return [], f"Google Custom Search request failed: {exc}"
@@ -249,7 +298,7 @@ def _search_bing_news(query: str, limit: int) -> tuple[list[dict[str, str]], str
             "https://www.bing.com/news/search",
             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
             params={"q": query, "format": "rss"},
-            timeout=12.0,
+            timeout=10.0,
         )
     except (urllib.error.URLError, OSError) as exc:
         return [], f"Bing News RSS request failed: {exc}"
@@ -270,7 +319,7 @@ def _search_openalex(query: str, limit: int) -> tuple[list[dict[str, str]], str 
             "https://api.openalex.org/works",
             headers={"User-Agent": USER_AGENT},
             params={"search": query, "per-page": limit},
-            timeout=12.0,
+            timeout=10.0,
         )
     except (urllib.error.URLError, OSError) as exc:
         return [], f"OpenAlex search request failed: {exc}"
@@ -316,13 +365,21 @@ def _search_openalex(query: str, limit: int) -> tuple[list[dict[str, str]], str 
     return results[:limit], None
 
 
-def search_web(query: str, settings: Settings, max_results: int = 5) -> dict[str, Any]:
-    """Search public web sources via Google Custom Search (if configured) and public news/research feeds."""
+def search_web(
+    query: str, settings: Settings, max_results: int = 5, use_cache: bool = True
+) -> dict[str, Any]:
+    """Search public web sources concurrently via configured providers and public feeds."""
     cleaned_query = " ".join(query.strip().split())[:300]
     if not cleaned_query:
         return {"ok": False, "tool": "web_search", "query": query, "error": "Empty search query.", "results": []}
 
     limit = max(1, min(max_results, 8))
+    cache_key = f"web:{int(settings.google_search_configured)}:{limit}:{cleaned_query.lower()}"
+    if use_cache:
+        cached = _TOOL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     provider_errors: list[str] = []
     providers_used: list[str] = []
     merged: list[dict[str, str]] = []
@@ -347,7 +404,7 @@ def search_web(query: str, settings: Settings, max_results: int = 5) -> dict[str
             provider_errors.append(gcs_err)
         elif gcs_results:
             _extend(gcs_results, "google_custom_search")
-            return {
+            payload = {
                 "ok": True,
                 "tool": "web_search",
                 "provider": "google_custom_search",
@@ -355,24 +412,30 @@ def search_web(query: str, settings: Settings, max_results: int = 5) -> dict[str
                 "results": merged,
                 "error": None,
             }
+            if use_cache:
+                _TOOL_CACHE.set(cache_key, payload)
+            return payload
 
-    # Public zero-key providers: combine current news coverage (Bing News RSS) + scholarly literature (OpenAlex)
+    # Run Bing News RSS and OpenAlex concurrently to reduce search latency.
     bing_limit = max(2, (limit + 1) // 2) if limit > 2 else limit
-    bing_results, bing_err = _search_bing_news(cleaned_query, bing_limit)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bing_future = pool.submit(_search_bing_news, cleaned_query, bing_limit)
+        oa_future = pool.submit(_search_openalex, cleaned_query, limit)
+        bing_results, bing_err = bing_future.result()
+        oa_results, oa_err = oa_future.result()
+
     if bing_err:
         provider_errors.append(bing_err)
     else:
         _extend(bing_results, "bing_news_rss")
 
-    if len(merged) < limit:
-        oa_results, oa_err = _search_openalex(cleaned_query, limit - len(merged))
-        if oa_err:
-            provider_errors.append(oa_err)
-        else:
-            _extend(oa_results, "openalex")
+    if oa_err:
+        provider_errors.append(oa_err)
+    else:
+        _extend(oa_results, "openalex")
 
     if merged:
-        return {
+        payload = {
             "ok": True,
             "tool": "web_search",
             "provider": "+".join(providers_used),
@@ -381,8 +444,10 @@ def search_web(query: str, settings: Settings, max_results: int = 5) -> dict[str
             "warnings": provider_errors if provider_errors else [],
             "error": None,
         }
+        if use_cache:
+            _TOOL_CACHE.set(cache_key, payload)
+        return payload
 
-    # Never mask provider HTTP/auth/rate-limit/parse failures as "no results"
     if provider_errors:
         return {
             "ok": False,
@@ -403,16 +468,48 @@ def search_web(query: str, settings: Settings, max_results: int = 5) -> dict[str
     }
 
 
-def search_wikipedia(query: str, limit: int = 4) -> dict[str, Any]:
-    """Search Wikipedia articles and fetch structured extracts with canonical URLs."""
+def _fetch_wikipedia_summary(title: str) -> dict[str, str] | None:
+    encoded = quote(title.replace(" ", "_"))
+    try:
+        summary_resp = _http_get_with_retry(
+            f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}",
+            headers={"User-Agent": USER_AGENT},
+            timeout=10.0,
+        )
+    except (urllib.error.URLError, OSError):
+        return None
+    if summary_resp.status_code != 200:
+        return None
+    try:
+        data = summary_resp.json()
+    except ValueError:
+        return None
+    page_url = (
+        data.get("content_urls", {}).get("desktop", {}).get("page")
+        or f"https://en.wikipedia.org/wiki/{encoded}"
+    )
+    return {
+        "title": data.get("title", title),
+        "url": page_url,
+        "snippet": (data.get("extract") or "")[:1500],
+    }
+
+
+def search_wikipedia(query: str, limit: int = 4, use_cache: bool = True) -> dict[str, Any]:
+    """Search Wikipedia articles and fetch structured extracts concurrently."""
     cleaned_query = " ".join(query.strip().split())[:200]
     if not cleaned_query:
         return {"ok": False, "tool": "search_wikipedia", "query": query, "error": "Empty query.", "results": []}
 
     capped = max(1, min(limit, 6))
+    cache_key = f"wiki:{capped}:{cleaned_query.lower()}"
+    if use_cache:
+        cached = _TOOL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     try:
-        search_resp = http_request(
-            "GET",
+        search_resp = _http_get_with_retry(
             "https://en.wikipedia.org/w/api.php",
             headers={"User-Agent": USER_AGENT},
             params={
@@ -423,7 +520,7 @@ def search_wikipedia(query: str, limit: int = 4) -> dict[str, Any]:
                 "format": "json",
                 "utf8": 1,
             },
-            timeout=12.0,
+            timeout=10.0,
         )
         if search_resp.status_code != 200:
             return {
@@ -434,38 +531,24 @@ def search_wikipedia(query: str, limit: int = 4) -> dict[str, Any]:
                 "results": [],
             }
         search_hits = search_resp.json().get("query", {}).get("search", [])
+        titles = [hit.get("title", "") for hit in search_hits if hit.get("title")]
         results: list[dict[str, str]] = []
-        for hit in search_hits:
-            title = hit.get("title", "")
-            if not title:
-                continue
-            encoded = quote(title.replace(" ", "_"))
-            summary_resp = http_request(
-                "GET",
-                f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}",
-                headers={"User-Agent": USER_AGENT},
-                timeout=12.0,
-            )
-            if summary_resp.status_code == 200:
-                data = summary_resp.json()
-                page_url = (
-                    data.get("content_urls", {}).get("desktop", {}).get("page")
-                    or f"https://en.wikipedia.org/wiki/{encoded}"
-                )
-                results.append(
-                    {
-                        "title": data.get("title", title),
-                        "url": page_url,
-                        "snippet": (data.get("extract") or "")[:1500],
-                    }
-                )
-        return {
+        if titles:
+            with ThreadPoolExecutor(max_workers=min(4, len(titles))) as pool:
+                for item in pool.map(_fetch_wikipedia_summary, titles):
+                    if item is not None:
+                        results.append(item)
+
+        payload = {
             "ok": len(results) > 0,
             "tool": "search_wikipedia",
             "query": cleaned_query,
             "results": results,
             "error": None if results else "No Wikipedia articles matched this query.",
         }
+        if use_cache and results:
+            _TOOL_CACHE.set(cache_key, payload)
+        return payload
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {
             "ok": False,
@@ -476,12 +559,18 @@ def search_wikipedia(query: str, limit: int = 4) -> dict[str, Any]:
         }
 
 
-def fetch_webpage(url: str) -> dict[str, Any]:
+def fetch_webpage(url: str, use_cache: bool = True) -> dict[str, Any]:
     """Safely fetch and extract readable text from a public URL (with SSRF redirect validation)."""
     try:
         current_url = validate_external_url(url, resolve_dns=True)
     except SecurityValidationError as exc:
         return {"ok": False, "tool": "fetch_webpage", "url": url, "error": str(exc)}
+
+    cache_key = f"page:{current_url}"
+    if use_cache:
+        cached = _TOOL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     try:
         response: HttpResponse | None = None
@@ -490,7 +579,7 @@ def fetch_webpage(url: str) -> dict[str, Any]:
                 "GET",
                 current_url,
                 headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"},
-                timeout=12.0,
+                timeout=10.0,
                 max_bytes=MAX_RESPONSE_BYTES,
                 follow_redirects=False,
             )
@@ -544,7 +633,7 @@ def fetch_webpage(url: str) -> dict[str, Any]:
                 "error": "Page returned insufficient readable text (likely client-rendered or blocked).",
             }
 
-        return {
+        payload = {
             "ok": True,
             "tool": "fetch_webpage",
             "url": current_url,
@@ -553,6 +642,9 @@ def fetch_webpage(url: str) -> dict[str, Any]:
             "excerpt": excerpt,
             "charCount": len(excerpt),
         }
+        if use_cache:
+            _TOOL_CACHE.set(cache_key, payload)
+        return payload
     except SecurityValidationError as exc:
         return {"ok": False, "tool": "fetch_webpage", "url": current_url, "error": str(exc)}
     except (urllib.error.URLError, OSError) as exc:

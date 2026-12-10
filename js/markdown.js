@@ -11,12 +11,27 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-function formatInline(escapedText) {
-  let out = escapedText.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+function formatInline(rawText) {
+  const linkTokens = [];
+  const tokenized = String(rawText).replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, label, url) => {
+      const token = `__ARALINK_${linkTokens.length}__`;
+      linkTokens.push({ label: escapeHtml(label), url: escapeHtml(url) });
+      return token;
+    }
+  );
+
+  let out = escapeHtml(tokenized);
+  out = out.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-  });
+  for (let i = 0; i < linkTokens.length; i += 1) {
+    const { label, url } = linkTokens[i];
+    out = out.replace(
+      `__ARALINK_${i}__`,
+      `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+    );
+  }
   return out;
 }
 
@@ -39,25 +54,24 @@ export function renderSafeMarkdown(markdownText) {
       continue;
     }
 
-    const escaped = escapeHtml(trimmed);
-    if (escaped.startsWith("### ")) {
+    if (trimmed.startsWith("### ")) {
       closeList();
-      htmlParts.push(`<h3>${formatInline(escaped.slice(4))}</h3>`);
-    } else if (escaped.startsWith("## ")) {
+      htmlParts.push(`<h3>${formatInline(trimmed.slice(4))}</h3>`);
+    } else if (trimmed.startsWith("## ")) {
       closeList();
-      htmlParts.push(`<h2>${formatInline(escaped.slice(3))}</h2>`);
-    } else if (escaped.startsWith("# ")) {
+      htmlParts.push(`<h2>${formatInline(trimmed.slice(3))}</h2>`);
+    } else if (trimmed.startsWith("# ")) {
       closeList();
-      htmlParts.push(`<h1>${formatInline(escaped.slice(2))}</h1>`);
-    } else if (escaped.startsWith("- ") || escaped.startsWith("* ")) {
+      htmlParts.push(`<h1>${formatInline(trimmed.slice(2))}</h1>`);
+    } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
       if (!inList) {
         htmlParts.push("<ul>");
         inList = true;
       }
-      htmlParts.push(`<li>${formatInline(escaped.slice(2))}</li>`);
+      htmlParts.push(`<li>${formatInline(trimmed.slice(2))}</li>`);
     } else {
       closeList();
-      htmlParts.push(`<p>${formatInline(escaped)}</p>`);
+      htmlParts.push(`<p>${formatInline(trimmed)}</p>`);
     }
   }
 

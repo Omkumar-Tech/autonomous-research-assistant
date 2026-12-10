@@ -10,10 +10,10 @@ export async function fetchPublicConfig() {
   return resp.json();
 }
 
-async function postJson(path, body) {
+async function postJson(path, body, headers = {}) {
   const resp = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
   const data = await resp.json().catch(() => ({}));
@@ -31,8 +31,13 @@ export function startResearch(objective, clarifications) {
   return postJson("/api/research/start", { objective, clarifications });
 }
 
-export async function fetchResearchJob(jobId) {
+function tokenHeaders(jobToken) {
+  return jobToken ? { "X-ARA-Job-Token": jobToken } : {};
+}
+
+export async function fetchResearchJob(jobId, jobToken = "") {
   const resp = await fetch(`/api/research/${encodeURIComponent(jobId)}`, {
+    headers: tokenHeaders(jobToken),
     cache: "no-store",
   });
   const data = await resp.json().catch(() => ({}));
@@ -42,8 +47,13 @@ export async function fetchResearchJob(jobId) {
   return data.job;
 }
 
-export async function streamResearchEvents(jobId, onEvent, signal) {
+export function cancelResearchJob(jobId, jobToken = "") {
+  return postJson(`/api/research/${encodeURIComponent(jobId)}/cancel`, {}, tokenHeaders(jobToken));
+}
+
+export async function streamResearchEvents(jobId, onEvent, signal, jobToken = "") {
   const resp = await fetch(`/api/research/${encodeURIComponent(jobId)}/stream`, {
+    headers: tokenHeaders(jobToken),
     cache: "no-store",
     signal,
   });

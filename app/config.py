@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+_EPHEMERAL_SESSION_SECRET = secrets.token_hex(32)
 
 
 def _load_dotenv_file(env_path: Path) -> None:
@@ -34,40 +36,6 @@ def _is_placeholder(value: str | None) -> bool:
     return value.strip().lower().startswith("your_")
 
 
-@dataclass(frozen=True)
-class Settings:
-    """Immutable server settings."""
-
-    port: int
-    host: str
-    app_env: str
-    gemini_api_key: str
-    gemini_model: str
-    google_search_api_key: str
-    google_search_engine_id: str
-
-    @property
-    def gemini_configured(self) -> bool:
-        return not _is_placeholder(self.gemini_api_key)
-
-    @property
-    def google_search_configured(self) -> bool:
-        return (
-            not _is_placeholder(self.google_search_api_key)
-            and not _is_placeholder(self.google_search_engine_id)
-        )
-
-    def public_config(self) -> dict[str, Any]:
-        """Return safe client-side configuration. Never includes server secrets."""
-        missing = [] if self.gemini_configured else ["GEMINI_API_KEY"]
-        return {
-            "appName": "Autonomous Research Assistant",
-            "geminiConfigured": self.gemini_configured,
-            "googleCustomSearchConfigured": self.google_search_configured,
-            "missingEnvVars": missing,
-        }
-
-
 def _read_first_env(*names: str) -> str:
     for name in names:
         val = os.getenv(name, "").strip().strip('"').strip("'")
@@ -80,9 +48,54 @@ def _read_first_env(*names: str) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class Settings:
+    """Immutable server settings."""
+
+    port: int
+    host: str
+    app_env: str
+    gemini_api_key: str
+    gemini_model: str
+    google_search_api_key: str
+    google_search_engine_id: str
+    session_secret: str = _EPHEMERAL_SESSION_SECRET
+    rate_limit_per_minute: int = 20
+
+    @property
+    def gemini_configured(self) -> bool:
+        return not _is_placeholder(self.gemini_api_key)
+
+    @property
+    def google_search_configured(self) -> bool:
+        return (
+            not _is_placeholder(self.google_search_api_key)
+            and not _is_placeholder(self.google_search_engine_id)
+        )
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.lower() == "production" or os.getenv("VERCEL") == "1"
+
+    def public_config(self) -> dict[str, Any]:
+        """Return safe client-side configuration. Never includes server secrets."""
+        missing = [] if self.gemini_configured else ["GEMINI_API_KEY"]
+        return {
+            "appName": "Autonomous Research Assistant",
+            "geminiConfigured": self.gemini_configured,
+            "googleCustomSearchConfigured": self.google_search_configured,
+            "missingEnvVars": missing,
+        }
+
+
 def load_settings() -> Settings:
     """Read current environment variables into a Settings instance."""
     _load_dotenv_file(ROOT_DIR / ".env")
+    try:
+        rate_limit = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "20")))
+    except ValueError:
+        rate_limit = 20
+
     return Settings(
         port=int(os.getenv("PORT", "8080")),
         host=os.getenv("HOST", "0.0.0.0"),
@@ -94,4 +107,6 @@ def load_settings() -> Settings:
         or "gemini-3.5-flash-lite",
         google_search_api_key=_read_first_env("GOOGLE_SEARCH_API_KEY"),
         google_search_engine_id=_read_first_env("GOOGLE_SEARCH_ENGINE_ID"),
+        session_secret=os.getenv("ARA_SESSION_SECRET", "").strip() or _EPHEMERAL_SESSION_SECRET,
+        rate_limit_per_minute=rate_limit,
     )

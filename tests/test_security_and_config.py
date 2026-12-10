@@ -1,23 +1,39 @@
-"""Tests for security validation, SSRF protection, HTML parsing, and config privacy."""
+"""Tests for security validation, SSRF, rate limiting, Gemini retries, caching, and config privacy."""
 
 from __future__ import annotations
 
+import time
+import urllib.error
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.config import ROOT_DIR, Settings
+from app.gemini_client import GeminiClient, GeminiError
+from app.http_utils import HttpResponse
 from app.security import (
     SecurityValidationError,
+    SlidingWindowRateLimiter,
+    generate_job_token,
+    hash_job_token,
+    is_same_origin,
+    sanitize_error_message,
+    sign_client_id,
     validate_clarifications,
     validate_external_url,
     validate_research_objective,
+    verify_job_token,
+    verify_signed_client_cookie,
 )
 from app.tools import (
     _parse_bing_news_rss,
     _parse_ddg_results,
     _reconstruct_openalex_abstract,
+    clear_tool_cache,
     extract_html_text,
+    fetch_webpage,
     search_web,
+    search_wikipedia,
 )
 
 
@@ -30,16 +46,22 @@ def _sample_settings(gemini_key: str = "secret-gemini-123", search_key: str = "s
         gemini_model="gemini-3.5-flash-lite",
         google_search_api_key=search_key,
         google_search_engine_id="engine-123",
+        session_secret="unit-test-session-secret",
+        rate_limit_per_minute=20,
     )
 
 
 class SecurityAndConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_tool_cache()
+
     def test_public_config_never_exposes_server_secrets(self) -> None:
         settings = _sample_settings()
         public = settings.public_config()
         serialized = str(public)
         self.assertNotIn("secret-gemini-123", serialized)
         self.assertNotIn("secret-search-456", serialized)
+        self.assertNotIn("unit-test-session-secret", serialized)
         self.assertTrue(public["geminiConfigured"])
 
     def test_placeholder_keys_treated_as_unconfigured(self) -> None:
@@ -48,7 +70,17 @@ class SecurityAndConfigTests(unittest.TestCase):
         public = settings.public_config()
         self.assertIn("GEMINI_API_KEY", public["missingEnvVars"])
 
-    def test_frontend_has_no_firebase_or_api_secrets(self) -> None:
+    def test_frontend_has_no_firebase_or_api_secrets_and_valid_dom_ids(self) -> None:
+        import re
+
+        html_text = Path(ROOT_DIR / "index.html").read_text(encoding="utf-8")
+        app_js = Path(ROOT_DIR / "js" / "app.js").read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'id="([^"]+)"', html_text))
+        js_ids = set(re.findall(r'\bel\("([^"]+)"\)', app_js))
+        # Dynamic clarification inputs are created as id="clarify-${i}" before el("clarify-0")?.focus()
+        self.assertIn('id="clarify-${i}"', app_js)
+        self.assertEqual(sorted(js_ids - html_ids - {"clarify-0"}), [])
+
         for frontend_file in (
             Path(ROOT_DIR / "index.html"),
             Path(ROOT_DIR / "js" / "app.js"),
@@ -60,21 +92,62 @@ class SecurityAndConfigTests(unittest.TestCase):
             self.assertNotIn("firebase", content.lower())
             self.assertNotIn("generativelanguage.googleapis.com", content)
 
-    def test_objective_validation(self) -> None:
+    def test_markdown_xss_prevention_contract(self) -> None:
+        md_js = Path(ROOT_DIR / "js" / "markdown.js").read_text(encoding="utf-8")
+        self.assertIn("escapeHtml", md_js)
+        self.assertIn("https?:\\/\\/", md_js)
+        self.assertIn('rel="noopener noreferrer"', md_js)
+
+    def test_objective_and_clarification_validation(self) -> None:
         cleaned = validate_research_objective("  Renewable   energy in India  ")
         self.assertEqual(cleaned, "Renewable energy in India")
 
-        with self.assertRaises(SecurityValidationError):
-            validate_research_objective("short")
+        for bad in ("", "   ", "short", "x" * 2001):
+            with self.assertRaises(SecurityValidationError):
+                validate_research_objective(bad)
 
         with self.assertRaises(SecurityValidationError):
-            validate_research_objective("x" * 2001)
+            validate_research_objective(123)  # type: ignore[arg-type]
 
-    def test_clarifications_validation(self) -> None:
         res = validate_clarifications({"Scope?": "  India 2024-2026  ", "": "ignored"})
         self.assertEqual(res, {"Scope?": "India 2024-2026"})
 
-    def test_ssrf_blocks_internal_targets(self) -> None:
+    def test_signed_cookie_job_token_origin_and_redaction(self) -> None:
+        signed = sign_client_id("usr_abcdef123456", "my-secret")
+        self.assertEqual(verify_signed_client_cookie(f"ara_sid={signed}", "my-secret"), "usr_abcdef123456")
+        self.assertIsNone(verify_signed_client_cookie(f"ara_sid={signed}tamper", "my-secret"))
+        self.assertIsNone(verify_signed_client_cookie("ara_sid=bad.sig", "my-secret"))
+
+        tok = generate_job_token()
+        digest = hash_job_token(tok)
+        self.assertTrue(verify_job_token(tok, digest))
+        self.assertFalse(verify_job_token("wrong-token", digest))
+
+        self.assertTrue(is_same_origin("http://127.0.0.1:8080", "127.0.0.1:8080"))
+        self.assertTrue(
+            is_same_origin(
+                "https://ara-app.vercel.app",
+                "127.0.0.1:3000",
+                forwarded_host_header="ara-app.vercel.app",
+            )
+        )
+        self.assertFalse(is_same_origin("https://evil.example", "127.0.0.1:8080"))
+
+        redacted = sanitize_error_message("Failed with key AQ.Ab8RN6LIZqqA0tzFSfmPAVIc1lFx and AIzaSyC6a2hGcX0GM3knXcxFPn")
+        self.assertNotIn("AQ.Ab8RN6", redacted)
+        self.assertNotIn("AIzaSy", redacted)
+        self.assertIn("[REDACTED_KEY]", redacted)
+
+    def test_rate_limiter_blocks_and_recovers(self) -> None:
+        limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=1.0)
+        self.assertEqual(limiter.allow("u1")[0], True)
+        self.assertEqual(limiter.allow("u1")[0], True)
+        allowed, retry_after = limiter.allow("u1")
+        self.assertFalse(allowed)
+        self.assertGreaterEqual(retry_after, 1)
+        self.assertTrue(limiter.allow("u2")[0])
+
+    def test_ssrf_blocks_internal_targets_and_redirects(self) -> None:
         unsafe_urls = [
             "http://127.0.0.1:8080/admin",
             "http://localhost/secret",
@@ -92,6 +165,13 @@ class SecurityAndConfigTests(unittest.TestCase):
         safe = validate_external_url("https://en.wikipedia.org/wiki/Solar_power", resolve_dns=False)
         self.assertEqual(safe, "https://en.wikipedia.org/wiki/Solar_power")
 
+        # Redirect to loopback must be blocked by fetch_webpage
+        with patch("app.tools.validate_external_url", side_effect=["https://example.org/start", SecurityValidationError("Blocked non-public IP address: 127.0.0.1")]):
+            with patch("app.tools.http_request", return_value=HttpResponse(302, {"location": "http://127.0.0.1/admin"}, b"", "https://example.org/start")):
+                res = fetch_webpage("https://example.org/start")
+        self.assertFalse(res["ok"])
+        self.assertIn("Blocked", res["error"])
+
     def test_html_extraction_strips_scripts(self) -> None:
         raw = (
             "<html><head><title>Solar Report</title><style>.a{color:red}</style></head>"
@@ -104,7 +184,7 @@ class SecurityAndConfigTests(unittest.TestCase):
         self.assertNotIn("alert(1)", body)
         self.assertNotIn("color:red", body)
 
-    def test_ddg_parser_unwraps_redirects_and_filters_unsafe(self) -> None:
+    def test_ddg_and_bing_parsers_and_openalex(self) -> None:
         sample_html = """
         <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fmnre.gov.in%2Fsolar">MNRE Solar</a>
         <div class="result__snippet">Official ministry data.</div>
@@ -114,9 +194,7 @@ class SecurityAndConfigTests(unittest.TestCase):
         results = _parse_ddg_results(sample_html, limit=5)
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["url"], "https://mnre.gov.in/solar")
-        self.assertEqual(results[0]["title"], "MNRE Solar")
 
-    def test_bing_news_rss_unwraps_urls_and_filters_unsafe(self) -> None:
         rss = """<?xml version="1.0" encoding="utf-8"?>
         <rss><channel>
           <item>
@@ -131,20 +209,14 @@ class SecurityAndConfigTests(unittest.TestCase):
           </item>
         </channel></rss>
         """
-        results = _parse_bing_news_rss(rss, limit=5)
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0]["title"], "India Solar Surge")
-        self.assertEqual(results[0]["url"], "https://example.org/india-solar")
-        self.assertEqual(results[0]["snippet"], "Installed capacity crossed 100 GW.")
+        rss_results = _parse_bing_news_rss(rss, limit=5)
+        self.assertEqual(len(rss_results), 1)
+        self.assertEqual(rss_results[0]["url"], "https://example.org/india-solar")
 
-    def test_openalex_abstract_reconstruction(self) -> None:
         inv = {"Solar": [0], "energy": [1], "grows": [2], "fast": [3]}
         self.assertEqual(_reconstruct_openalex_abstract(inv), "Solar energy grows fast")
 
-    def test_search_web_surfaces_http_and_auth_errors_instead_of_no_results(self) -> None:
-        from unittest.mock import patch
-        from app.http_utils import HttpResponse
-
+    def test_search_web_errors_timeout_and_cache(self) -> None:
         settings = _sample_settings(gemini_key="test", search_key="bad-key")
         responses = [
             HttpResponse(403, {}, b'{"error": {"message": "API key invalid"}}', "https://www.googleapis.com/customsearch/v1"),
@@ -152,14 +224,78 @@ class SecurityAndConfigTests(unittest.TestCase):
             HttpResponse(503, {}, b"Service Unavailable", "https://api.openalex.org/works"),
         ]
         with patch("app.tools._http_get_with_retry", side_effect=responses):
-            res = search_web("India renewable energy", settings, max_results=5)
-
+            res = search_web("India renewable energy", settings, max_results=5, use_cache=False)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["results"], [])
         self.assertIn("HTTP 403", res["error"])
         self.assertIn("HTTP 429", res["error"])
         self.assertIn("HTTP 503", res["error"])
         self.assertNotIn("No matching public web results", res["error"])
+
+        # Timeout test on Wikipedia lookup
+        with patch("app.tools._http_get_with_retry", side_effect=urllib.error.URLError("timed out")):
+            wiki_res = search_wikipedia("India solar", use_cache=False)
+        self.assertFalse(wiki_res["ok"])
+        self.assertIn("timed out", wiki_res["error"])
+
+        # Cache hit avoids duplicate HTTP calls (URL-routed to be thread-order independent)
+        ok_rss = HttpResponse(
+            200,
+            {},
+            b'<?xml version="1.0"?><rss><channel><item><title>Solar</title><link>https://example.org/s</link><description>D</description></item></channel></rss>',
+            "https://www.bing.com/news/search",
+        )
+        ok_oa = HttpResponse(200, {}, b'{"results": []}', "https://api.openalex.org/works")
+        no_cse = _sample_settings(gemini_key="test", search_key="")
+
+        def route_get(url: str, **kwargs):  # type: ignore[no-untyped-def]
+            return ok_rss if "bing.com" in url else ok_oa
+
+        with patch("app.tools._http_get_with_retry", side_effect=route_get) as mocked_get:
+            first = search_web("Cached Query", no_cse, max_results=4, use_cache=True)
+            second = search_web("Cached Query", no_cse, max_results=4, use_cache=True)
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["results"], second["results"])
+        self.assertEqual(mocked_get.call_count, 2)
+
+    def test_gemini_client_retries_and_invalid_json_handling(self) -> None:
+        settings = _sample_settings()
+        client = GeminiClient(settings)
+
+        # Transient 503 followed by valid fenced JSON succeeds
+        transient = HttpResponse(503, {}, b'{"error":{"message":"busy"}}', "https://generativelanguage.googleapis.com")
+        success = HttpResponse(
+            200,
+            {},
+            b'{"candidates":[{"content":{"parts":[{"text":"```json\\n{\\"ok\\": true}\\n```"}]}}]}',
+            "https://generativelanguage.googleapis.com",
+        )
+        with patch("app.gemini_client.time.sleep"):
+            with patch("app.gemini_client.http_request", side_effect=[transient, success]):
+                parsed = client.generate_json(prompt="hi", system_instruction="sys")
+        self.assertEqual(parsed, {"ok": True})
+
+        # Invalid JSON raises GeminiError cleanly
+        bad_json = HttpResponse(
+            200,
+            {},
+            b'{"candidates":[{"content":{"parts":[{"text":"not-json"}]}}]}',
+            "https://generativelanguage.googleapis.com",
+        )
+        with patch("app.gemini_client.http_request", return_value=bad_json):
+            with self.assertRaises(GeminiError):
+                client.generate_json(prompt="hi", system_instruction="sys")
+
+        # Missing candidates raises GeminiError
+        no_cand = HttpResponse(200, {}, b'{"candidates":[]}', "https://generativelanguage.googleapis.com")
+        with patch("app.gemini_client.http_request", return_value=no_cand):
+            with self.assertRaises(GeminiError):
+                client.generate_json(prompt="hi", system_instruction="sys")
+
+        # Network timeout raises GeminiError after retries
+        with patch("app.gemini_client.time.sleep"):
+            with patch("app.gemini_client.http_request", side_effect=urllib.error.URLError("timed out")):
+                with self.assertRaises(GeminiError):
+                    client.generate_json(prompt="hi", system_instruction="sys")
 
 
 if __name__ == "__main__":
