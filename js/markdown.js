@@ -11,13 +11,29 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+export function sanitizeExternalUrl(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 function formatInline(rawText) {
   const linkTokens = [];
   const tokenized = String(rawText).replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    (_, label, url) => {
+    (fullMatch, label, url) => {
+      const safeHref = sanitizeExternalUrl(url);
+      if (!safeHref) return fullMatch;
       const token = `__ARALINK_${linkTokens.length}__`;
-      linkTokens.push({ label: escapeHtml(label), url: escapeHtml(url) });
+      linkTokens.push({ label: escapeHtml(label), url: escapeHtml(safeHref) });
       return token;
     }
   );
@@ -29,7 +45,7 @@ function formatInline(rawText) {
     const { label, url } = linkTokens[i];
     out = out.replace(
       `__ARALINK_${i}__`,
-      `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      () => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
     );
   }
   return out;

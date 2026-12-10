@@ -67,19 +67,15 @@ export async function streamResearchEvents(jobId, onEvent, signal, jobToken = ""
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const chunks = buffer.split("\n\n");
-    buffer = chunks.pop() || "";
-
+  const processChunks = (chunks) => {
     for (const chunk of chunks) {
       const lines = chunk.split("\n");
       let eventName = "message";
       const dataLines = [];
       for (const line of lines) {
+        if (!line || line.startsWith(":")) {
+          continue;
+        }
         if (line.startsWith("event:")) {
           eventName = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
@@ -87,7 +83,7 @@ export async function streamResearchEvents(jobId, onEvent, signal, jobToken = ""
         }
       }
       if (eventName === "end") {
-        return;
+        return true;
       }
       if (dataLines.length > 0) {
         try {
@@ -97,6 +93,25 @@ export async function streamResearchEvents(jobId, onEvent, signal, jobToken = ""
           // Ignore malformed keepalive chunks
         }
       }
+    }
+    return false;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      if (buffer.trim()) {
+        processChunks([buffer]);
+      }
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+
+    const chunks = buffer.split("\n\n");
+    buffer = chunks.pop() || "";
+
+    if (processChunks(chunks)) {
+      return;
     }
   }
 }

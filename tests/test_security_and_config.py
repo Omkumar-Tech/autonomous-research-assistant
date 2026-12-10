@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import io
+import os
+import socket
 import time
 import urllib.error
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
-from app.config import ROOT_DIR, Settings
+from app.config import ROOT_DIR, Settings, load_settings
 from app.gemini_client import GeminiClient, GeminiError
 from app.http_utils import HttpResponse
 from app.security import (
     SecurityValidationError,
     SlidingWindowRateLimiter,
+    extract_client_ip,
     generate_job_token,
     hash_job_token,
     is_same_origin,
@@ -94,9 +99,17 @@ class SecurityAndConfigTests(unittest.TestCase):
 
     def test_markdown_xss_prevention_contract(self) -> None:
         md_js = Path(ROOT_DIR / "js" / "markdown.js").read_text(encoding="utf-8")
+        app_js = Path(ROOT_DIR / "js" / "app.js").read_text(encoding="utf-8")
+        api_js = Path(ROOT_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        html_text = Path(ROOT_DIR / "index.html").read_text(encoding="utf-8")
+
         self.assertIn("escapeHtml", md_js)
-        self.assertIn("https?:\\/\\/", md_js)
+        self.assertIn("sanitizeExternalUrl", md_js)
+        self.assertIn("() => `<a href=", md_js)
         self.assertIn('rel="noopener noreferrer"', md_js)
+        self.assertIn("sanitizeExternalUrl", app_js)
+        self.assertIn('replaceAll("\\r\\n", "\\n")', api_js)
+        self.assertIn('<option value="cancelled">', html_text)
 
     def test_objective_and_clarification_validation(self) -> None:
         cleaned = validate_research_objective("  Renewable   energy in India  ")
@@ -124,19 +137,78 @@ class SecurityAndConfigTests(unittest.TestCase):
         self.assertFalse(verify_job_token("wrong-token", digest))
 
         self.assertTrue(is_same_origin("http://127.0.0.1:8080", "127.0.0.1:8080"))
+        # Untrusted X-Forwarded-Host must NOT bypass origin validation by default
+        self.assertFalse(
+            is_same_origin(
+                "https://evil.example",
+                "127.0.0.1:8080",
+                forwarded_host_header="evil.example",
+            )
+        )
         self.assertTrue(
             is_same_origin(
                 "https://ara-app.vercel.app",
                 "127.0.0.1:3000",
                 forwarded_host_header="ara-app.vercel.app",
+                trust_forwarded_host=True,
             )
         )
         self.assertFalse(is_same_origin("https://evil.example", "127.0.0.1:8080"))
+        self.assertFalse(
+            is_same_origin("", "127.0.0.1:8080", sec_fetch_site="cross-site")
+        )
+        self.assertFalse(
+            is_same_origin("", "127.0.0.1:8080", referer_header="https://evil.example/csrf")
+        )
+
+        # Client IP extraction trusts X-Forwarded-For only when explicitly enabled
+        self.assertEqual(
+            extract_client_ip("10.0.0.1", "203.0.113.5, 10.0.0.1", trust_proxy_headers=False),
+            "10.0.0.1",
+        )
+        self.assertEqual(
+            extract_client_ip("10.0.0.1", "203.0.113.5, 10.0.0.1", trust_proxy_headers=True),
+            "203.0.113.5",
+        )
+        # Empty secret must fail safely
+        with self.assertRaises(ValueError):
+            sign_client_id("usr_abcdef123456", "")
+        self.assertIsNone(verify_signed_client_cookie(f"ara_sid={signed}", ""))
 
         redacted = sanitize_error_message("Failed with key AQ.Ab8RN6LIZqqA0tzFSfmPAVIc1lFx and AIzaSyC6a2hGcX0GM3knXcxFPn")
         self.assertNotIn("AQ.Ab8RN6", redacted)
         self.assertNotIn("AIzaSy", redacted)
         self.assertIn("[REDACTED_KEY]", redacted)
+
+    def test_production_requires_stable_session_secret(self) -> None:
+        env_missing = {
+            "APP_ENV": "production",
+            "GEMINI_API_KEY": "secret-gemini-123",
+            "ARA_SESSION_SECRET": "",
+        }
+        with patch.dict(os.environ, env_missing, clear=False):
+            with patch("app.config._load_dotenv_file"):
+                cfg = load_settings()
+        self.assertTrue(cfg.is_production)
+        self.assertFalse(cfg.session_secret_configured)
+        self.assertTrue(cfg.validate_production_config())
+        self.assertIn("ARA_SESSION_SECRET", cfg.public_config()["missingEnvVars"])
+
+        env_short = {**env_missing, "ARA_SESSION_SECRET": "too-short-secret"}
+        with patch.dict(os.environ, env_short, clear=False):
+            with patch("app.config._load_dotenv_file"):
+                cfg_short = load_settings()
+        self.assertFalse(cfg_short.session_secret_configured)
+
+        env_valid = {
+            **env_missing,
+            "ARA_SESSION_SECRET": "a" * 40,
+        }
+        with patch.dict(os.environ, env_valid, clear=False):
+            with patch("app.config._load_dotenv_file"):
+                cfg_valid = load_settings()
+        self.assertTrue(cfg_valid.session_secret_configured)
+        self.assertEqual(cfg_valid.validate_production_config(), [])
 
     def test_rate_limiter_blocks_and_recovers(self) -> None:
         limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=1.0)
@@ -153,6 +225,14 @@ class SecurityAndConfigTests(unittest.TestCase):
             "http://localhost/secret",
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.5/internal",
+            "http://100.64.0.1/",
+            "http://100.127.255.254/status",
+            "http://192.0.2.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:100.64.0.1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1%25lo0]/",
             "https://user:pass@example.com/",
             "file:///etc/passwd",
             "http://service.internal/api",
@@ -171,6 +251,43 @@ class SecurityAndConfigTests(unittest.TestCase):
                 res = fetch_webpage("https://example.org/start")
         self.assertFalse(res["ok"])
         self.assertIn("Blocked", res["error"])
+
+    def test_dns_rebinding_pinned_ip_prevents_second_dns_lookup(self) -> None:
+        dns_calls: list[tuple[Any, ...]] = []
+        connect_targets: list[tuple[str, int]] = []
+
+        def fake_getaddrinfo(host: Any, port: Any, family: int = 0, type: int = 0, proto: int = 0, flags: int = 0):  # type: ignore[no-untyped-def]
+            dns_calls.append((host, port, flags))
+            if host == "rebind.example":
+                # First DNS resolution returns public IP; a second lookup would be malicious rebinding!
+                if len([c for c in dns_calls if c[0] == "rebind.example"]) == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 0))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 0))]
+            if host == "93.184.216.34":
+                self.assertTrue(flags & socket.AI_NUMERICHOST)
+                return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", int(port or 80)))]
+            raise AssertionError(f"Unexpected DNS lookup for {host!r}")
+
+        body_bytes = b"<html><title>Pinned</title><body><p>" + b"Valid public research content. " * 4 + b"</p></body></html>"
+        raw_http = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+            + str(len(body_bytes)).encode("ascii")
+            + b"\r\n\r\n"
+            + body_bytes
+        )
+        fake_sock = MagicMock()
+        fake_sock.connect.side_effect = lambda addr: connect_targets.append(addr)
+        fake_sock.makefile.return_value = io.BytesIO(raw_http)
+
+        with patch("app.security.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            with patch("app.http_utils.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                with patch("app.http_utils.socket.socket", return_value=fake_sock):
+                    res = fetch_webpage("http://rebind.example/report", use_cache=False)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["title"], "Pinned")
+        self.assertEqual(connect_targets, [("93.184.216.34", 80)])
+        self.assertEqual([c[0] for c in dns_calls], ["rebind.example", "93.184.216.34"])
 
     def test_html_extraction_strips_scripts(self) -> None:
         raw = (
@@ -215,6 +332,37 @@ class SecurityAndConfigTests(unittest.TestCase):
 
         inv = {"Solar": [0], "energy": [1], "grows": [2], "fast": [3]}
         self.assertEqual(_reconstruct_openalex_abstract(inv), "Solar energy grows fast")
+        # Non-int / negative positions in malformed OpenAlex payload are ignored safely
+        self.assertEqual(
+            _reconstruct_openalex_abstract({"bad": ["x", -1], "good": [0]}),  # type: ignore[dict-item]
+            "good",
+        )
+        # XML DOCTYPE/ENTITY declarations are rejected to prevent entity expansion
+        import xml.etree.ElementTree as ET
+
+        with self.assertRaises(ET.ParseError):
+            _parse_bing_news_rss('<!DOCTYPE foo [<!ENTITY x "a">]><rss/>', limit=5)
+
+    def test_fetch_webpage_blocks_excessive_redirects_and_invalid_wiki_urls(self) -> None:
+        redirect_resp = HttpResponse(302, {"location": "https://example.org/hop"}, b"", "https://example.org/start")
+        with patch("app.tools.validate_external_url", return_value="https://example.org/hop"):
+            with patch("app.tools.http_request", return_value=redirect_resp):
+                res = fetch_webpage("https://example.org/start", use_cache=False)
+        self.assertFalse(res["ok"])
+        self.assertIn("Too many redirects", res["error"])
+
+        bad_wiki_payload = {
+            "title": "Test/Page",
+            "extract": "Clean summary text.",
+            "content_urls": {"desktop": {"page": "javascript:alert(1)"}},
+        }
+        with patch("app.tools._http_get_with_retry", return_value=HttpResponse(200, {}, str(bad_wiki_payload).replace("'", '"').encode("utf-8"), "https://en.wikipedia.org")):
+            from app.tools import _fetch_wikipedia_summary
+
+            summary = _fetch_wikipedia_summary("Test/Page")
+        assert summary is not None
+        self.assertTrue(summary["url"].startswith("https://en.wikipedia.org/wiki/"))
+        self.assertNotIn("javascript:", summary["url"])
 
     def test_search_web_errors_timeout_and_cache(self) -> None:
         settings = _sample_settings(gemini_key="test", search_key="bad-key")

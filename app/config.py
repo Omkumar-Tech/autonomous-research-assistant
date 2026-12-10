@@ -61,6 +61,7 @@ class Settings:
     google_search_engine_id: str
     session_secret: str = _EPHEMERAL_SESSION_SECRET
     rate_limit_per_minute: int = 20
+    trust_proxy_headers: bool = False
 
     @property
     def gemini_configured(self) -> bool:
@@ -74,16 +75,48 @@ class Settings:
         )
 
     @property
+    def is_serverless(self) -> bool:
+        return os.getenv("VERCEL") == "1"
+
+    @property
     def is_production(self) -> bool:
-        return self.app_env.lower() == "production" or os.getenv("VERCEL") == "1"
+        return self.app_env.lower() == "production" or self.is_serverless
+
+    @property
+    def session_secret_configured(self) -> bool:
+        if not self.session_secret or _is_placeholder(self.session_secret):
+            return False
+        if self.is_production and (
+            self.session_secret == _EPHEMERAL_SESSION_SECRET or len(self.session_secret) < 32
+        ):
+            return False
+        return True
+
+    def validate_production_config(self) -> list[str]:
+        """Return missing or invalid required production settings."""
+        if not self.is_production:
+            return []
+        errors: list[str] = []
+        if not self.session_secret_configured:
+            errors.append(
+                "ARA_SESSION_SECRET must be set to a random secret of at least 32 characters in production."
+            )
+        return errors
 
     def public_config(self) -> dict[str, Any]:
         """Return safe client-side configuration. Never includes server secrets."""
         missing = [] if self.gemini_configured else ["GEMINI_API_KEY"]
+        if self.is_production and not self.session_secret_configured:
+            missing.append("ARA_SESSION_SECRET")
+        serverless = self.is_serverless
         return {
             "appName": "Autonomous Research Assistant",
             "geminiConfigured": self.gemini_configured,
             "googleCustomSearchConfigured": self.google_search_configured,
+            "sessionSecurityConfigured": self.session_secret_configured,
+            "executionMode": "serverless" if serverless else "persistent",
+            "supportsLiveStreaming": not serverless,
+            "supportsServerJobLookup": not serverless,
             "missingEnvVars": missing,
         }
 
@@ -91,6 +124,19 @@ class Settings:
 def load_settings() -> Settings:
     """Read current environment variables into a Settings instance."""
     _load_dotenv_file(ROOT_DIR / ".env")
+    app_env = os.getenv("APP_ENV", "development").strip() or "development"
+    is_prod = app_env.lower() == "production" or os.getenv("VERCEL") == "1"
+    raw_secret = os.getenv("ARA_SESSION_SECRET", "").strip().strip('"').strip("'")
+    if _is_placeholder(raw_secret):
+        raw_secret = ""
+    session_secret = raw_secret if is_prod else (raw_secret or _EPHEMERAL_SESSION_SECRET)
+
+    trust_proxy_raw = os.getenv("TRUST_PROXY_HEADERS", "").strip().lower()
+    trust_proxy_headers = (
+        trust_proxy_raw in {"1", "true", "yes"}
+        or (os.getenv("VERCEL") == "1" and trust_proxy_raw not in {"0", "false", "no"})
+    )
+
     try:
         rate_limit = max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "20")))
     except ValueError:
@@ -99,7 +145,7 @@ def load_settings() -> Settings:
     return Settings(
         port=int(os.getenv("PORT", "8080")),
         host=os.getenv("HOST", "0.0.0.0"),
-        app_env=os.getenv("APP_ENV", "development"),
+        app_env=app_env,
         gemini_api_key=_read_first_env(
             "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_API_KEY"
         ),
@@ -107,6 +153,7 @@ def load_settings() -> Settings:
         or "gemini-3.5-flash-lite",
         google_search_api_key=_read_first_env("GOOGLE_SEARCH_API_KEY"),
         google_search_engine_id=_read_first_env("GOOGLE_SEARCH_ENGINE_ID"),
-        session_secret=os.getenv("ARA_SESSION_SECRET", "").strip() or _EPHEMERAL_SESSION_SECRET,
+        session_secret=session_secret,
         rate_limit_per_minute=rate_limit,
+        trust_proxy_headers=trust_proxy_headers,
     )

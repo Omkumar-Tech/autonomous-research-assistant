@@ -34,6 +34,27 @@ class ResearchCancelledError(Exception):
     """Raised internally when an active research job is cancelled by its owner."""
 
 
+class JobCapacityError(RuntimeError):
+    """Raised when active concurrent research jobs exceed safe server capacity."""
+
+
+class StreamCapacityError(RuntimeError):
+    """Raised when concurrent SSE subscriptions exceed safe limits."""
+
+
+def _put_drop_oldest(q: queue.Queue[dict[str, Any] | None], item: dict[str, Any] | None) -> None:
+    """Non-blocking bounded queue insert that drops oldest items instead of blocking under lock."""
+    while True:
+        try:
+            q.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -84,11 +105,21 @@ class ResearchJobManager:
         tool_overrides: dict[str, Callable[..., dict[str, Any]]] | None = None,
         *,
         max_jobs: int = 50,
+        max_active_jobs: int = 10,
+        max_active_per_user: int = 3,
+        max_sse_per_job: int = 5,
+        max_total_sse: int = 50,
+        max_queue_size: int = 256,
         job_ttl_seconds: float = 3600.0,
     ) -> None:
         self.settings = settings
         self.tool_overrides = tool_overrides or {}
         self.max_jobs = max(5, max_jobs)
+        self.max_active_jobs = max(1, max_active_jobs)
+        self.max_active_per_user = max(1, max_active_per_user)
+        self.max_sse_per_job = max(1, max_sse_per_job)
+        self.max_total_sse = max(1, max_total_sse)
+        self.max_queue_size = max(16, max_queue_size)
         self.job_ttl_seconds = max(60.0, job_ttl_seconds)
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_timestamps: dict[str, float] = {}
@@ -134,6 +165,22 @@ class ResearchJobManager:
         }
         with self._lock:
             self._prune_old_jobs_locked()
+            active_global = sum(
+                1 for existing in self._jobs.values() if existing["status"] not in TERMINAL_STATUSES
+            )
+            if active_global >= self.max_active_jobs:
+                raise JobCapacityError(
+                    "Server is busy processing maximum concurrent research sessions. Please try again shortly."
+                )
+            active_user = sum(
+                1
+                for existing in self._jobs.values()
+                if existing["userId"] == user_id and existing["status"] not in TERMINAL_STATUSES
+            )
+            if active_user >= self.max_active_per_user:
+                raise JobCapacityError(
+                    "Too many concurrent research sessions are active for your session. Please wait or cancel one."
+                )
             self._jobs[job_id] = job
             self._job_timestamps[job_id] = time.monotonic()
             self._token_hashes[job_id] = token_hash
@@ -148,7 +195,15 @@ class ResearchJobManager:
                 daemon=True,
                 name=f"ara-job-{job_id}",
             )
-            worker.start()
+            try:
+                worker.start()
+            except RuntimeError as exc:
+                with self._lock:
+                    if job_id in self._jobs:
+                        self._jobs[job_id]["status"] = "failed"
+                        self._jobs[job_id]["error"] = "Unable to schedule background research worker."
+                        self._jobs[job_id]["updatedAt"] = _utc_now()
+                raise JobCapacityError("Unable to start background research thread.") from exc
         else:
             self._run_job(job_id, client)
         return self.get_job(job_id, user_id, job_token=None, _internal=True)  # type: ignore[return-value]
@@ -199,11 +254,17 @@ class ResearchJobManager:
 
     @staticmethod
     def _build_snapshot(job: dict[str, Any], *, include_excerpts: bool = False) -> dict[str, Any]:
-        snap = copy.deepcopy(job)
-        if not include_excerpts:
-            for src in snap.get("sources") or []:
-                src.pop("excerpt", None)
-        return snap
+        return {
+            key: (
+                [
+                    {sk: sv for sk, sv in src.items() if include_excerpts or sk != "excerpt"}
+                    for src in value
+                ]
+                if key == "sources"
+                else copy.deepcopy(value)
+            )
+            for key, value in job.items()
+        }
 
     def get_job(
         self,
@@ -260,10 +321,22 @@ class ResearchJobManager:
             job = self._jobs.get(job_id)
             if not job or not self._is_authorized_locked(job_id, user_id, job_token):
                 return None
-            q: queue.Queue[dict[str, Any] | None] = queue.Queue()
-            q.put({"type": "snapshot", "job": self._build_snapshot(job, include_excerpts=False)})
+            if job["status"] not in TERMINAL_STATUSES:
+                if len(self._queues[job_id]) >= self.max_sse_per_job:
+                    raise StreamCapacityError(
+                        "Too many live streams are open for this research session."
+                    )
+                total_streams = sum(len(listeners) for listeners in self._queues.values())
+                if total_streams >= self.max_total_sse:
+                    raise StreamCapacityError(
+                        "Server has reached maximum concurrent live streams."
+                    )
+            q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=self.max_queue_size)
+            _put_drop_oldest(
+                q, {"type": "snapshot", "job": self._build_snapshot(job, include_excerpts=False)}
+            )
             if job["status"] in TERMINAL_STATUSES:
-                q.put(None)
+                _put_drop_oldest(q, None)
             else:
                 self._queues[job_id].append(q)
             return q
@@ -280,21 +353,28 @@ class ResearchJobManager:
             if ev is not None and ev.is_set():
                 raise ResearchCancelledError("Research session was cancelled.")
 
+    def _is_cancelled_locked(self, job_id: str) -> bool:
+        ev = self._cancel_events.get(job_id)
+        job = self._jobs.get(job_id)
+        return (ev is not None and ev.is_set()) or (job is not None and job["status"] == "cancelled")
+
     def _emit(self, job_id: str, event_type: str, payload: dict[str, Any]) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
                 return
+            if event_type != "job_cancelled" and self._is_cancelled_locked(job_id):
+                return
             job["updatedAt"] = _utc_now()
             snapshot = self._build_snapshot(job, include_excerpts=False)
             event = {"type": event_type, "payload": payload, "job": snapshot}
             for q in list(self._queues.get(job_id, [])):
-                q.put(event)
+                _put_drop_oldest(q, event)
 
     def _close_streams(self, job_id: str) -> None:
         with self._lock:
             for q in list(self._queues.get(job_id, [])):
-                q.put(None)
+                _put_drop_oldest(q, None)
 
     def _log_activity(
         self, job_id: str, message: str, level: str = "info", step: str | None = None
@@ -308,7 +388,9 @@ class ResearchJobManager:
         }
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or (
+                self._is_cancelled_locked(job_id) and not message.startswith("Research execution cancelled")
+            ):
                 return
             job["activityLog"].append(entry)
         self._emit(job_id, "activity", entry)
@@ -318,7 +400,7 @@ class ResearchJobManager:
     ) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or self._is_cancelled_locked(job_id):
                 return
             job["currentStep"] = step_id
             for step in job["steps"]:
@@ -358,7 +440,7 @@ class ResearchJobManager:
         added_or_updated = False
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or self._is_cancelled_locked(job_id):
                 return
             sources = job["sources"]
             for existing in sources:
@@ -382,6 +464,8 @@ class ResearchJobManager:
         self._check_cancelled(job_id)
         step_id = self._get_current_step(job_id)
         with self._lock:
+            if self._is_cancelled_locked(job_id):
+                raise ResearchCancelledError("Research session was cancelled.")
             task["status"] = "in_progress"
             task_title = task["title"]
             tool_name = task.get("tool", "web_search")
@@ -407,6 +491,8 @@ class ResearchJobManager:
         if not result.get("ok"):
             err = str(result.get("error") or "Tool returned no usable data.")
             with self._lock:
+                if self._is_cancelled_locked(job_id):
+                    raise ResearchCancelledError("Research session was cancelled.")
                 task["status"] = "failed"
                 task["error"] = err
             self._log_activity(
@@ -490,6 +576,8 @@ class ResearchJobManager:
                                 )
 
         with self._lock:
+            if self._is_cancelled_locked(job_id):
+                raise ResearchCancelledError("Research session was cancelled.")
             task["status"] = "completed"
             task["resultSummary"] = f"Collected {collected_count} source record(s)."
         self._log_activity(
@@ -690,10 +778,13 @@ class ResearchJobManager:
                 current_analysis = copy.deepcopy(job.get("analysis") or {})
                 sources_count = len(job["sources"])
 
+            all_failed = [
+                t for t in current_plan if t["status"] == "failed"
+            ]
             unhandled_failures = [
                 t
-                for t in current_plan
-                if t["status"] == "failed" and t["id"] not in handled_failed_ids
+                for t in all_failed
+                if t["id"] not in handled_failed_ids
             ]
             needs_adaptation = (
                 (not current_analysis.get("sufficient", True))
@@ -723,7 +814,7 @@ class ResearchJobManager:
                 ),
                 prompt=(
                     f"Objective: {objective}\n"
-                    f"Failed tasks: {json.dumps([{'title': t['title'], 'tool': t['tool'], 'query': t['queryOrUrl'], 'error': t.get('error')} for t in unhandled_failures])}\n"
+                    f"Failed tasks: {json.dumps([{'title': t['title'], 'tool': t['tool'], 'query': t['queryOrUrl'], 'error': t.get('error')} for t in all_failed])}\n"
                     f"Identified gaps: {json.dumps(current_analysis.get('gaps', []))}\n"
                     f"Sources collected so far: {sources_count}\n\n"
                     "Return JSON:\n"

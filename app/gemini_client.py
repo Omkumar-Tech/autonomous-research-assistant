@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 from typing import Any
@@ -69,7 +70,9 @@ class GeminiClient:
         if response_mime_type:
             payload["generationConfig"]["responseMimeType"] = response_mime_type
 
-        max_attempts = 3
+        is_serverless = os.getenv("VERCEL") == "1"
+        max_attempts = 2 if is_serverless else 3
+        req_timeout = 18.0 if is_serverless else 35.0
         resp = None
         for attempt in range(max_attempts):
             try:
@@ -78,7 +81,7 @@ class GeminiClient:
                     url,
                     headers={"x-goog-api-key": self.settings.gemini_api_key},
                     json_body=payload,
-                    timeout=35.0,
+                    timeout=req_timeout,
                     max_bytes=2_000_000,
                 )
             except (urllib.error.URLError, OSError) as exc:

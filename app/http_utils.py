@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+
+from app.security import SecurityValidationError, is_public_ip
 
 DEFAULT_SSL_CONTEXT = ssl.create_default_context()
 
@@ -36,6 +40,94 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _connect_pinned_socket(
+    pinned_ips: tuple[str, ...],
+    port: int,
+    timeout: float | None,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Open TCP socket strictly to pre-validated public IP literals (zero secondary DNS)."""
+    last_exc: OSError | None = None
+    for ip in pinned_ips:
+        if not is_public_ip(ip):
+            raise SecurityValidationError(f"Blocked non-public pinned IP address: {ip}")
+        try:
+            addr_list = socket.getaddrinfo(
+                ip, port, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST
+            )
+        except OSError as exc:
+            last_exc = exc
+            continue
+        for af, socktype, proto, _, sockaddr in addr_list:
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:  # type: ignore[attr-defined]
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                last_exc = exc
+                if sock is not None:
+                    sock.close()
+    if last_exc is not None:
+        raise last_exc
+    raise OSError("No pinned IP addresses available to connect.")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, *, pinned_ips: tuple[str, ...], **kwargs: Any) -> None:
+        self._pinned_ips = pinned_ips
+        super().__init__(host, **kwargs)
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_socket(
+            self._pinned_ips, self.port, self.timeout, self.source_address
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, *, pinned_ips: tuple[str, ...], **kwargs: Any) -> None:
+        self._pinned_ips = pinned_ips
+        super().__init__(host, **kwargs)
+
+    def connect(self) -> None:
+        raw_sock = _connect_pinned_socket(
+            self._pinned_ips, self.port, self.timeout, self.source_address
+        )
+        server_hostname = self._tunnel_host if getattr(self, "_tunnel_host", None) else self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ips: tuple[str, ...]) -> None:
+        super().__init__()
+        self._pinned_ips = pinned_ips
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        pinned = self._pinned_ips
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPConnection(host, pinned_ips=pinned, **kwargs),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ips: tuple[str, ...], *, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._pinned_ips = pinned_ips
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        pinned = self._pinned_ips
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(host, pinned_ips=pinned, **kwargs),
+            req,
+            context=self._context,
+        )
+
+
 def http_request(
     method: str,
     url: str,
@@ -47,6 +139,7 @@ def http_request(
     timeout: float = 12.0,
     max_bytes: int = 1_000_000,
     follow_redirects: bool = True,
+    pinned_ips: tuple[str, ...] | None = None,
 ) -> HttpResponse:
     """Execute a synchronous HTTP(S) request and return an HttpResponse."""
     target_url = url
@@ -71,9 +164,15 @@ def http_request(
         method=method.upper(),
     )
 
-    handlers: list[urllib.request.BaseHandler] = [
-        urllib.request.HTTPSHandler(context=DEFAULT_SSL_CONTEXT)
-    ]
+    if pinned_ips:
+        handlers: list[urllib.request.BaseHandler] = [
+            _PinnedHTTPHandler(pinned_ips),
+            _PinnedHTTPSHandler(pinned_ips, context=DEFAULT_SSL_CONTEXT),
+        ]
+    else:
+        handlers = [
+            urllib.request.HTTPSHandler(context=DEFAULT_SSL_CONTEXT),
+        ]
     if not follow_redirects:
         handlers.append(_NoRedirectHandler())
     opener = urllib.request.build_opener(*handlers)

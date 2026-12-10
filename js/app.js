@@ -10,11 +10,12 @@ import {
   startResearch,
   streamResearchEvents,
 } from "./api.js";
-import { escapeHtml, renderSafeMarkdown } from "./markdown.js";
+import { escapeHtml, renderSafeMarkdown, sanitizeExternalUrl } from "./markdown.js";
 
 const EXAMPLE_OBJECTIVE =
   "Research renewable energy developments in India and prepare a structured report.";
 const HISTORY_STORAGE_KEY = "ara_research_history_v1";
+const JOB_TOKENS_STORAGE_KEY = "ara_job_tokens_v1";
 const TERMINAL_STATUSES = new Set([
   "completed",
   "completed_with_limitations",
@@ -79,6 +80,27 @@ function showGlobalAlert(message) {
   }
   box.textContent = message;
   box.classList.remove("hidden");
+}
+
+function loadJobTokens() {
+  try {
+    const raw = sessionStorage.getItem(JOB_TOKENS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveJobToken(jobId, jobToken) {
+  if (!jobId || !jobToken) return;
+  state.jobTokens[jobId] = jobToken;
+  try {
+    sessionStorage.setItem(JOB_TOKENS_STORAGE_KEY, JSON.stringify(state.jobTokens));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
 }
 
 function loadSavedSessions() {
@@ -264,11 +286,55 @@ function renderHistory() {
   }
 }
 
-function openSavedSession(session) {
-  if (session.status === "in_progress" && state.activeJob?.jobId === session.jobId) {
-    renderExecutionView(state.activeJob);
-    setActiveView("execution");
-    return;
+async function openSavedSession(session) {
+  if (session.status === "in_progress") {
+    if (state.activeJob?.jobId === session.jobId) {
+      renderExecutionView(state.activeJob);
+      setActiveView("execution");
+      return;
+    }
+    if (state.publicConfig && state.publicConfig.supportsServerJobLookup === false) {
+      const expiredSession = {
+        ...session,
+        status: "failed",
+        error: "Serverless execution did not finish before the tab closed.",
+        updatedAt: new Date().toISOString(),
+      };
+      saveSessionLocally(expiredSession, true);
+      renderExecutionView(expiredSession);
+      setActiveView("execution");
+      return;
+    }
+
+    const token = state.jobTokens[session.jobId] || "";
+    try {
+      const latest = await fetchResearchJob(session.jobId, token);
+      state.activeJob = latest;
+      saveSessionLocally(latest, true);
+      if (latest.report && TERMINAL_STATUSES.has(latest.status)) {
+        renderResultView(latest);
+        setActiveView("result");
+        return;
+      }
+      renderExecutionView(latest);
+      setActiveView("execution");
+      if (!TERMINAL_STATUSES.has(latest.status) && state.publicConfig?.supportsLiveStreaming !== false) {
+        watchJobStream(latest.jobId, token);
+      }
+      return;
+    } catch {
+      const expiredSession = {
+        ...session,
+        status: "failed",
+        error: "Active server session could not be resumed (job expired or server restarted).",
+        updatedAt: new Date().toISOString(),
+      };
+      saveSessionLocally(expiredSession, true);
+      showGlobalAlert("Previous in-progress session expired on the server and was marked failed.");
+      renderExecutionView(expiredSession);
+      setActiveView("execution");
+      return;
+    }
   }
   if (session.report) {
     renderResultView(session);
@@ -360,7 +426,7 @@ async function handleNewResearchSubmit(event) {
 
     const { job, jobToken } = await startResearch(objective, clarifications);
     if (jobToken) {
-      state.jobTokens[job.jobId] = jobToken;
+      saveJobToken(job.jobId, jobToken);
     }
     state.activeJob = job;
     saveSessionLocally(job, true);
@@ -377,6 +443,7 @@ async function handleNewResearchSubmit(event) {
     }
   } catch (err) {
     showNewResearchError(err.message || "Unable to start research session.");
+    announceStatus(err.message || "Unable to start research session.");
   } finally {
     setNewResearchLoading(false);
   }
@@ -403,6 +470,12 @@ async function watchJobStream(jobId, jobToken) {
       controller.signal,
       jobToken
     );
+    if (!controller.signal.aborted && !TERMINAL_STATUSES.has(state.activeJob?.status)) {
+      const latest = await fetchResearchJob(jobId, jobToken);
+      state.activeJob = latest;
+      renderExecutionView(latest);
+      saveSessionLocally(latest, true);
+    }
   } catch (err) {
     if (err.name === "AbortError") return;
     try {
@@ -502,7 +575,9 @@ function renderExecutionView(job) {
   stepsEl.innerHTML = (job.steps || [])
     .map(
       (step) => `
-      <li class="workflow-step is-${escapeHtml(step.status)}">
+      <li class="workflow-step is-${escapeHtml(step.status)}"${
+        step.status === "in_progress" ? ' aria-current="step"' : ""
+      }>
         <div>
           <div class="step-title">${escapeHtml(step.label)}</div>
           ${step.summary ? `<div class="step-summary">${escapeHtml(step.summary)}</div>` : ""}
@@ -549,16 +624,19 @@ function renderExecutionView(job) {
     sourcesEl.innerHTML = `<li class="muted-text">No sources collected yet.</li>`;
   } else {
     sourcesEl.innerHTML = sources
-      .map(
-        (src) => `
+      .map((src) => {
+        const safeUrl = sanitizeExternalUrl(src.url);
+        const label = escapeHtml(src.title || src.url);
+        const linkHtml = safeUrl
+          ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+          : `<span>${label}</span>`;
+        return `
         <li class="source-item">
-          <a href="${escapeHtml(src.url)}" target="_blank" rel="noopener noreferrer">
-            ${escapeHtml(src.title || src.url)}
-          </a>
+          ${linkHtml}
           ${src.snippet ? `<div class="step-summary">${escapeHtml(src.snippet)}</div>` : ""}
         </li>
-      `
-      )
+      `;
+      })
       .join("");
   }
 }
@@ -592,15 +670,13 @@ function renderResultView(session) {
   const sources = report.sources || session.sources || [];
   el("result-sources-list").innerHTML = sources.length
     ? sources
-        .map(
-          (s) => `
-          <li>
-            <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
-            s.title || s.url
-          )}</a>
-          </li>
-        `
-        )
+        .map((s) => {
+          const safeUrl = sanitizeExternalUrl(s.url);
+          const label = escapeHtml(s.title || s.url);
+          return safeUrl
+            ? `<li><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${label}</a></li>`
+            : `<li><span>${label}</span></li>`;
+        })
         .join("")
     : `<li class="muted-text">No external sources verified.</li>`;
 
@@ -704,6 +780,7 @@ function wireEvents() {
 }
 
 async function bootstrap() {
+  state.jobTokens = loadJobTokens();
   wireEvents();
   state.sessions = loadSavedSessions();
   renderDashboard();
@@ -712,10 +789,17 @@ async function bootstrap() {
 
   try {
     state.publicConfig = await fetchPublicConfig();
-    if (!state.publicConfig.geminiConfigured) {
+    const missing = state.publicConfig.missingEnvVars || [];
+    if (missing.length > 0) {
       showGlobalAlert(
-        "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in your environment variables to run live AI research."
+        `Missing server configuration (${missing.join(", ")}). Update your environment variables before running live AI research.`
       );
+    }
+    const serverlessNote = el("serverless-mode-note");
+    if (serverlessNote && state.publicConfig.supportsLiveStreaming === false) {
+      serverlessNote.textContent =
+        "Running in synchronous serverless mode: live step streaming and mid-run cancellation require local or container hosting; results appear once execution finishes.";
+      serverlessNote.classList.remove("hidden");
     }
   } catch {
     showGlobalAlert(

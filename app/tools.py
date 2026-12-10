@@ -209,6 +209,8 @@ def _unwrap_bing_news_url(link: str) -> str:
 
 def _parse_bing_news_rss(raw_xml: str, limit: int) -> list[dict[str, str]]:
     """Parse Bing News RSS XML into verified title/url/snippet records."""
+    if "<!entity" in raw_xml[:2000].lower() or "<!doctype" in raw_xml[:2000].lower():
+        raise ET.ParseError("Unsafe XML DTD/entity declaration rejected.")
     root = ET.fromstring(raw_xml)
     tag_strip = re.compile(r"<[^>]+>")
     results: list[dict[str, str]] = []
@@ -237,7 +239,8 @@ def _reconstruct_openalex_abstract(inverted_index: dict[str, list[int]] | None) 
     for word, indices in inverted_index.items():
         if isinstance(indices, list):
             for idx in indices:
-                positions[idx] = word
+                if isinstance(idx, int) and idx >= 0:
+                    positions[idx] = str(word)
     return " ".join(positions[i] for i in sorted(positions))[:450]
 
 
@@ -469,7 +472,7 @@ def search_web(
 
 
 def _fetch_wikipedia_summary(title: str) -> dict[str, str] | None:
-    encoded = quote(title.replace(" ", "_"))
+    encoded = quote(title.replace(" ", "_"), safe="")
     try:
         summary_resp = _http_get_with_retry(
             f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}",
@@ -484,10 +487,14 @@ def _fetch_wikipedia_summary(title: str) -> dict[str, str] | None:
         data = summary_resp.json()
     except ValueError:
         return None
-    page_url = (
+    raw_url = (
         data.get("content_urls", {}).get("desktop", {}).get("page")
         or f"https://en.wikipedia.org/wiki/{encoded}"
     )
+    try:
+        page_url = validate_external_url(str(raw_url), resolve_dns=False)
+    except SecurityValidationError:
+        page_url = f"https://en.wikipedia.org/wiki/{encoded}"
     return {
         "title": data.get("title", title),
         "url": page_url,
@@ -560,9 +567,10 @@ def search_wikipedia(query: str, limit: int = 4, use_cache: bool = True) -> dict
 
 
 def fetch_webpage(url: str, use_cache: bool = True) -> dict[str, Any]:
-    """Safely fetch and extract readable text from a public URL (with SSRF redirect validation)."""
+    """Safely fetch and extract readable text from a public URL (with IP-pinned SSRF protection)."""
+    resolved_ips: list[str] = []
     try:
-        current_url = validate_external_url(url, resolve_dns=True)
+        current_url = validate_external_url(url, resolve_dns=True, resolved_ips=resolved_ips)
     except SecurityValidationError as exc:
         return {"ok": False, "tool": "fetch_webpage", "url": url, "error": str(exc)}
 
@@ -575,6 +583,7 @@ def fetch_webpage(url: str, use_cache: bool = True) -> dict[str, Any]:
     try:
         response: HttpResponse | None = None
         for _ in range(4):
+            pinned = tuple(resolved_ips) if resolved_ips else None
             response = http_request(
                 "GET",
                 current_url,
@@ -582,18 +591,29 @@ def fetch_webpage(url: str, use_cache: bool = True) -> dict[str, Any]:
                 timeout=10.0,
                 max_bytes=MAX_RESPONSE_BYTES,
                 follow_redirects=False,
+                pinned_ips=pinned,
             )
             if response.status_code in {301, 302, 303, 307, 308}:
                 location = response.headers.get("location", "")
                 if not location:
                     break
                 next_url = urljoin(current_url, location)
-                current_url = validate_external_url(next_url, resolve_dns=True)
+                resolved_ips = []
+                current_url = validate_external_url(next_url, resolve_dns=True, resolved_ips=resolved_ips)
                 continue
             break
 
         if response is None:
             return {"ok": False, "tool": "fetch_webpage", "url": current_url, "error": "No HTTP response."}
+
+        if response.status_code in {301, 302, 303, 307, 308}:
+            return {
+                "ok": False,
+                "tool": "fetch_webpage",
+                "url": current_url,
+                "statusCode": response.status_code,
+                "error": "Too many redirects while fetching source.",
+            }
 
         if response.status_code >= 400:
             return {

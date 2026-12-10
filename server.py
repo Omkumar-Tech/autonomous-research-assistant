@@ -20,13 +20,19 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
-from app.agent import ResearchJobManager, analyze_objective_clarity
+from app.agent import (
+    JobCapacityError,
+    ResearchJobManager,
+    StreamCapacityError,
+    analyze_objective_clarity,
+)
 from app.config import ROOT_DIR, Settings, load_settings
 from app.gemini_client import GeminiClient, GeminiError
 from app.security import (
     SESSION_COOKIE_NAME,
     SecurityValidationError,
     SlidingWindowRateLimiter,
+    extract_client_ip,
     generate_client_id,
     generate_job_token,
     hash_job_token,
@@ -75,6 +81,9 @@ class AppState:
     rate_limiter: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(max_requests=20, window_seconds=60.0)
     )
+    ip_rate_limiter: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(max_requests=60, window_seconds=60.0)
+    )
 
 
 def create_app_state(
@@ -82,17 +91,23 @@ def create_app_state(
     gemini_factory: Callable[[Settings], GeminiClient] | None = None,
     tool_overrides: dict[str, Callable[..., dict[str, Any]]] | None = None,
     rate_limiter: SlidingWindowRateLimiter | None = None,
+    ip_rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> AppState:
     """Create wired application state for production or tests."""
     resolved = settings or load_settings()
     limiter = rate_limiter or SlidingWindowRateLimiter(
         max_requests=resolved.rate_limit_per_minute, window_seconds=60.0
     )
+    ip_limiter = ip_rate_limiter or SlidingWindowRateLimiter(
+        max_requests=max(limiter.max_requests * 3, limiter.max_requests),
+        window_seconds=limiter.window_seconds,
+    )
     return AppState(
         settings=resolved,
         job_manager=ResearchJobManager(resolved, tool_overrides=tool_overrides),
         gemini_factory=gemini_factory or GeminiClient,
         rate_limiter=limiter,
+        ip_rate_limiter=ip_limiter,
     )
 
 
@@ -205,6 +220,35 @@ def _static_response(
     return 200, headers, content
 
 
+def _production_config_error(settings: Settings) -> str | None:
+    errors = settings.validate_production_config()
+    return "; ".join(errors) if errors else None
+
+
+def _check_post_rate_limit(
+    state: AppState, *, client_id: str | None, client_ip: str, path: str, cost: int = 1
+) -> tuple[bool, int]:
+    """Enforce both per-session/anonymous limits and shared-NAT per-IP anti-rotation ceilings."""
+    if client_id:
+        allowed_sid, retry_sid = state.rate_limiter.allow(f"sid:{client_id}:{path}", cost=cost)
+        if not allowed_sid:
+            return False, retry_sid
+    else:
+        allowed_anon, retry_anon = state.rate_limiter.allow(
+            f"anon:{client_ip}:{path}", cost=cost
+        )
+        if not allowed_anon:
+            return False, retry_anon
+
+    ip_scope = "/api/research/start" if path == "/api/research/start" else "api"
+    allowed_ip, retry_ip = state.ip_rate_limiter.allow(
+        f"ip:{client_ip}:{ip_scope}", cost=cost
+    )
+    if not allowed_ip:
+        return False, retry_ip
+    return True, 0
+
+
 def dispatch_request(
     state: AppState,
     *,
@@ -219,13 +263,34 @@ def dispatch_request(
     hdrs = {k.lower(): v for k, v in (headers_map or {}).items()}
     path = urlparse(raw_path).path
     upper_method = method.upper()
+    resolved_ip = extract_client_ip(
+        client_ip,
+        hdrs.get("x-forwarded-for", ""),
+        trust_proxy_headers=state.settings.trust_proxy_headers,
+    )
+    prod_error = _production_config_error(state.settings)
 
     cookie_hdr = hdrs.get("cookie", "")
-    client_id = verify_signed_client_cookie(cookie_hdr, state.settings.session_secret)
+    client_id = (
+        verify_signed_client_cookie(cookie_hdr, state.settings.session_secret)
+        if prod_error is None
+        else None
+    )
     job_token = hdrs.get("x-ara-job-token", "").strip()
 
     if upper_method == "GET":
         if path == "/api/health":
+            if prod_error is not None:
+                return _json_response(
+                    503,
+                    {
+                        "status": "misconfigured",
+                        "geminiConfigured": state.settings.gemini_configured,
+                        "sessionSecurityConfigured": False,
+                        "missingEnvVars": ["ARA_SESSION_SECRET"],
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
             return _json_response(
                 200,
                 {
@@ -236,12 +301,14 @@ def dispatch_request(
             )
         if path == "/api/public-config":
             extra: list[tuple[str, str]] = []
-            if client_id is None:
+            if client_id is None and prod_error is None:
                 extra.append(_build_session_cookie_header(generate_client_id(), state.settings))
             return _json_response(200, state.settings.public_config(), extra_headers=extra)
 
         job_match = JOB_ROUTE_RE.match(path)
         if job_match:
+            if prod_error is not None:
+                return _json_response(503, {"error": prod_error})
             if client_id is None and not job_token:
                 return _json_response(
                     401, {"error": "Session cookie or X-ARA-Job-Token header required."}
@@ -255,7 +322,7 @@ def dispatch_request(
             return _json_response(404, {"error": "API endpoint not found."})
 
         extra_static: list[tuple[str, str]] = []
-        if client_id is None and path in {"/", "/index.html"}:
+        if client_id is None and prod_error is None and path in {"/", "/index.html"}:
             extra_static.append(_build_session_cookie_header(generate_client_id(), state.settings))
         return _static_response(
             path,
@@ -268,11 +335,32 @@ def dispatch_request(
             hdrs.get("origin", ""),
             hdrs.get("host", ""),
             hdrs.get("x-forwarded-host", ""),
+            trust_forwarded_host=state.settings.trust_proxy_headers,
+            referer_header=hdrs.get("referer", ""),
+            sec_fetch_site=hdrs.get("sec-fetch-site", ""),
         ):
             return _json_response(403, {"error": "Cross-origin POST requests are not allowed."})
 
+        if prod_error is not None and path.startswith("/api/research/"):
+            return _json_response(503, {"error": prod_error})
+
+        content_type = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type and content_type != "application/json":
+            return _json_response(
+                415, {"error": "Unsupported Content-Type; application/json is required."}
+            )
+
         cancel_match = JOB_CANCEL_RE.match(path)
         if cancel_match:
+            allowed, retry_after = _check_post_rate_limit(
+                state, client_id=client_id, client_ip=resolved_ip, path="/api/research/cancel"
+            )
+            if not allowed:
+                return _json_response(
+                    429,
+                    {"error": "Rate limit exceeded. Please wait briefly before retrying."},
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
             if client_id is None and not job_token:
                 return _json_response(
                     401, {"error": "Session cookie or X-ARA-Job-Token header required."}
@@ -287,8 +375,10 @@ def dispatch_request(
         if path not in {"/api/research/analyze", "/api/research/start"}:
             return _json_response(404, {"error": "API endpoint not found."})
 
-        rate_key = f"{client_id or client_ip}:{path}"
-        allowed, retry_after = state.rate_limiter.allow(rate_key)
+        cost = 2 if path == "/api/research/start" else 1
+        allowed, retry_after = _check_post_rate_limit(
+            state, client_id=client_id, client_ip=resolved_ip, path=path, cost=cost
+        )
         if not allowed:
             return _json_response(
                 429,
@@ -337,6 +427,12 @@ def dispatch_request(
             )
         except SecurityValidationError as exc:
             return _json_response(400, {"error": sanitize_error_message(str(exc))})
+        except JobCapacityError as exc:
+            return _json_response(
+                429,
+                {"error": sanitize_error_message(str(exc))},
+                extra_headers=[("Retry-After", "5")],
+            )
         except GeminiError as exc:
             return _json_response(exc.status_code, {"error": sanitize_error_message(str(exc))})
 
@@ -365,11 +461,21 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             if body:
                 self.wfile.write(body)
 
-        def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
-            status, headers, body = _json_response(status_code, payload)
+        def _send_json(
+            self,
+            status_code: int,
+            payload: dict[str, Any],
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
+            status, headers, body = _json_response(status_code, payload, extra_headers=extra_headers)
             self._write_response(status, headers, body)
 
         def _stream_job_events(self, job_id: str) -> None:
+            prod_error = _production_config_error(state.settings)
+            if prod_error is not None:
+                self._send_json(503, {"error": prod_error})
+                return
+
             hdrs = self._headers_dict()
             client_id = verify_signed_client_cookie(
                 hdrs.get("cookie", ""), state.settings.session_secret
@@ -379,7 +485,30 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(401, {"error": "Session cookie or X-ARA-Job-Token header required."})
                 return
 
-            q = state.job_manager.subscribe(job_id, client_id, job_token=job_token)
+            resolved_ip = extract_client_ip(
+                self.client_address[0],
+                hdrs.get("x-forwarded-for", ""),
+                trust_proxy_headers=state.settings.trust_proxy_headers,
+            )
+            allowed, retry_after = state.ip_rate_limiter.allow(f"sse:{client_id or resolved_ip}")
+            if not allowed:
+                self._send_json(
+                    429,
+                    {"error": "Too many live stream requests."},
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
+                return
+
+            try:
+                q = state.job_manager.subscribe(job_id, client_id, job_token=job_token)
+            except StreamCapacityError as exc:
+                self._send_json(
+                    429,
+                    {"error": sanitize_error_message(str(exc))},
+                    extra_headers=[("Retry-After", "5")],
+                )
+                return
+
             if q is None:
                 self._send_json(404, {"error": "Research session not found."})
                 return
@@ -594,6 +723,11 @@ def main(argv: list[str] | None = None) -> int:
         return stop_running_server()
 
     app_state = create_app_state()
+    prod_error = _production_config_error(app_state.settings)
+    if prod_error is not None:
+        print(f"Configuration error: {prod_error}", file=sys.stderr)
+        return 1
+
     host = app_state.settings.host
     port = app_state.settings.port
 
